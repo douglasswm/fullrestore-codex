@@ -1,0 +1,76 @@
+# ========================
+# FullRestore .dockerignore
+# ========================
+
+# Git
+.git/
+.gitignore
+
+# IDE
+.idea/
+.vscode/
+*.sublime-*
+
+# Documentation
+*.md
+!README.md
+docs/
+specs/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+.coverage
+htmlcov/
+.tox/
+
+# Node.js
+node_modules/
+.npm/
+.next/
+out/
+coverage/
+
+# Playwright
+/test-results/
+/playwright-report/
+/playwright/.cache/
+
+# Environment files
+.env
+.env.*
+*.env
+!.env.example
+
+# Docker
+Dockerfile*
+docker-compose*.yml
+.dockerignore
+
+# Terraform
+.terraform/
+*.tfstate*
+
+# Logs
+*.log
+logs/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local config
+*.local
+.claude/
+
+# Test fixtures
+tests/fixtures/

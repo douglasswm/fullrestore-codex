@@ -1,0 +1,2587 @@
+openapi: 3.1.0
+info:
+  title: FullRestore API
+  description: |
+    Natural Language to Infrastructure - Deploy applications with zero DevOps knowledge.
+
+    FullRestore is an autonomous DevOps platform that enables "Natural Language to Infrastructure"
+    deployment. Users connect GitHub repositories, the system analyzes codebases with AI (Claude),
+    generates deployment intents, compiles to OpenTofu/Terraform, and executes in isolated sandboxes
+    to deliver live URLs.
+
+    ## Authentication
+
+    All endpoints except `/health` and `/api/auth/*` require JWT Bearer authentication.
+    Obtain tokens via the GitHub OAuth flow at `/api/auth/github/callback`.
+
+    ## Rate Limiting
+
+    | Endpoint Category | Limit | Window |
+    |------------------|-------|--------|
+    | General API | 100 requests | 1 minute |
+    | Deployment triggers | 10 requests | 1 minute |
+    | Analysis triggers | 5 requests | 1 minute |
+    | WebSocket connections | 10 concurrent | Per user |
+
+    Rate limit headers are included in all responses:
+    - `X-RateLimit-Limit`: Maximum requests allowed
+    - `X-RateLimit-Remaining`: Requests remaining in window
+    - `X-RateLimit-Reset`: Unix timestamp when window resets
+
+  version: 0.1.0
+  contact:
+    name: FullRestore Support
+    url: https://github.com/fullrestore/fullrestore
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+
+servers:
+  - url: http://localhost:8000
+    description: Local development server
+  - url: https://api.fullrestore.dev
+    description: Production server
+
+tags:
+  - name: Health
+    description: Health check endpoints
+  - name: authentication
+    description: GitHub OAuth authentication
+  - name: repositories
+    description: Repository management and analysis
+  - name: deployments
+    description: Deployment lifecycle management
+  - name: providers
+    description: Cloud provider credential management
+  - name: groups
+    description: Repository group management
+  - name: quotas
+    description: User quota information
+  - name: webhooks
+    description: GitHub webhook handlers
+  - name: infrastructure
+    description: Infrastructure state and dashboard
+
+paths:
+  /health:
+    get:
+      tags:
+        - Health
+      summary: Health check
+      description: Health check endpoint for load balancers and monitoring
+      operationId: healthCheck
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: healthy
+                  environment:
+                    type: string
+                    example: development
+
+  # Authentication Endpoints
+  /api/auth/github:
+    get:
+      tags:
+        - authentication
+      summary: Get GitHub OAuth redirect URL
+      description: Returns the URL to redirect users to for GitHub OAuth authorization
+      operationId: getGitHubOAuthUrl
+      parameters:
+        - name: state
+          in: query
+          description: CSRF state parameter
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OAuth redirect URL
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  redirect_url:
+                    type: string
+                    format: uri
+
+  /api/auth/github/callback:
+    get:
+      tags:
+        - authentication
+      summary: Handle GitHub OAuth callback
+      description: Exchanges the authorization code for tokens and creates a user session
+      operationId: githubOAuthCallback
+      parameters:
+        - name: code
+          in: query
+          required: true
+          description: OAuth authorization code from GitHub
+          schema:
+            type: string
+        - name: state
+          in: query
+          description: CSRF state parameter for validation
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Authentication successful
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthCallbackResponse'
+        '400':
+          description: Invalid authorization code
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: Authentication failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/auth/refresh:
+    post:
+      tags:
+        - authentication
+      summary: Refresh access token
+      description: Refresh access token using refresh token
+      operationId: refreshToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshTokenRequest'
+      responses:
+        '200':
+          description: Tokens refreshed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '401':
+          description: Invalid refresh token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/auth/logout:
+    post:
+      tags:
+        - authentication
+      summary: Logout user
+      description: In a stateless JWT system, the client discards tokens
+      operationId: logout
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Logged out successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                    example: Logged out successfully
+
+  # Repository Endpoints
+  /api/repositories:
+    get:
+      tags:
+        - repositories
+      summary: List repositories
+      description: List GitHub repositories accessible by the current user via GitHub App installation
+      operationId: listRepositories
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: page
+          in: query
+          description: Page number
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: per_page
+          in: query
+          description: Items per page
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 30
+      responses:
+        '200':
+          description: Paginated list of repositories
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepositoryListResponse'
+        '401':
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/repositories/{owner}/{repo}:
+    get:
+      tags:
+        - repositories
+      summary: Get repository details
+      description: Get details for a specific repository
+      operationId: getRepository
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Repository details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepositoryResponse'
+        '403':
+          description: GitHub App not installed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: Repository not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/repositories/{owner}/{repo}/branches:
+    get:
+      tags:
+        - repositories
+      summary: List repository branches
+      description: List all branches for a repository sorted with default branch first
+      operationId: listBranches
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: List of branches
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BranchListResponse'
+
+  /api/repositories/{owner}/{repo}/analyze:
+    post:
+      tags:
+        - repositories
+      summary: Analyze repository
+      description: Analyze a repository to detect project type and configuration
+      operationId: analyzeRepository
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: branch
+          in: query
+          description: Branch to analyze (defaults to default branch)
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Analysis result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisResponse'
+
+  /api/repositories/{owner}/{repo}/scan:
+    post:
+      tags:
+        - repositories
+      summary: Deep scan repository
+      description: Perform deep scan to detect all services in repository (monorepo support)
+      operationId: deepScanRepository
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: owner
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: repo
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: branch
+          in: query
+          description: Branch to scan (defaults to default branch)
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Monorepo analysis result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MonorepoAnalysisResponse'
+
+  # Deployment Endpoints
+  /api/deployments:
+    get:
+      tags:
+        - deployments
+      summary: List deployments
+      description: List user's deployments with optional status filter
+      operationId: listDeployments
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          description: Filter by deployment status
+          schema:
+            $ref: '#/components/schemas/DeploymentStatus'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: List of deployments
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DeploymentResponse'
+
+    post:
+      tags:
+        - deployments
+      summary: Create deployment
+      description: Create a new deployment and start async deployment task
+      operationId: createDeployment
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeploymentRequest'
+      responses:
+        '200':
+          description: Deployment queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '403':
+          description: Quota exceeded or GitHub App not installed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/deployments/preview:
+    post:
+      tags:
+        - deployments
+      summary: Preview deployment
+      description: Preview deployment configuration without deploying
+      operationId: previewDeployment
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeploymentPreviewRequest'
+      responses:
+        '200':
+          description: Deployment preview with cost estimate and diagram
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeploymentPreviewResponse'
+
+  /api/deployments/batch:
+    post:
+      tags:
+        - deployments
+      summary: Create batch deployment
+      description: Deploy up to 10 repositories concurrently to their specified providers
+      operationId: createBatchDeployment
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchDeploymentRequest'
+      responses:
+        '200':
+          description: Batch deployment results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchDeploymentResponse'
+
+  /api/deployments/multi:
+    post:
+      tags:
+        - deployments
+      summary: Create multi-service deployment
+      description: Deploy multiple services from a single repository (monorepo support)
+      operationId: createMultiServiceDeployment
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MultiServiceDeploymentRequest'
+      responses:
+        '200':
+          description: Multi-service deployment queued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MultiServiceDeploymentResponse'
+
+  /api/deployments/bulk-teardown:
+    post:
+      tags:
+        - deployments
+      summary: Bulk teardown
+      description: Teardown multiple deployments at once
+      operationId: bulkTeardown
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkTeardownRequest'
+      responses:
+        '200':
+          description: Bulk teardown results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkTeardownResponse'
+
+  /api/deployments/{deployment_id}:
+    get:
+      tags:
+        - deployments
+      summary: Get deployment
+      description: Get deployment details
+      operationId: getDeployment
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: deployment_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Deployment details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeploymentResponse'
+        '404':
+          description: Deployment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+    delete:
+      tags:
+        - deployments
+      summary: Delete deployment (teardown)
+      description: Start an async teardown task to destroy the infrastructure
+      operationId: deleteDeployment
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: deployment_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Teardown started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeardownResponse'
+        '404':
+          description: Deployment not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: Deployment is already destroying or destroyed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/deployments/{deployment_id}/logs:
+    get:
+      tags:
+        - deployments
+      summary: Get deployment logs
+      description: Get deployment logs with pagination
+      operationId: getDeploymentLogs
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: deployment_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: log_type
+          in: query
+          description: Filter by log type
+          schema:
+            type: string
+            enum: [stdout, stderr, system]
+      responses:
+        '200':
+          description: Deployment logs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeploymentLogResponse'
+
+  /api/deployments/{deployment_id}/sbom:
+    get:
+      tags:
+        - deployments
+      summary: Get deployment SBOM
+      description: Get Software Bill of Materials for a deployment
+      operationId: getDeploymentSBOM
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: deployment_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: SBOM download response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SBOMDownloadResponse'
+        '404':
+          description: SBOM not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/deployments/{deployment_id}/history:
+    get:
+      tags:
+        - deployments
+      summary: Get deployment history
+      description: Get deployment version history for rollback
+      operationId: getDeploymentHistory
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: deployment_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Deployment version history
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeploymentHistoryResponse'
+
+  /api/deployments/{deployment_id}/rollback:
+    post:
+      tags:
+        - deployments
+      summary: Rollback deployment
+      description: Rollback deployment to a previous version
+      operationId: rollbackDeployment
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: deployment_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RollbackRequest'
+      responses:
+        '200':
+          description: Rollback initiated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+        '404':
+          description: Deployment or version not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/deployments/{deployment_id}/cancel:
+    post:
+      tags:
+        - deployments
+      summary: Cancel deployment
+      description: Cancel an in-progress deployment
+      operationId: cancelDeployment
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: deployment_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Cancellation requested
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  deployment_id:
+                    type: string
+
+  /api/deployments/{deployment_id}/redeploy:
+    post:
+      tags:
+        - deployments
+      summary: Redeploy
+      description: Redeploy an existing deployment
+      operationId: redeploy
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: deployment_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Redeploy initiated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TaskResponse'
+
+  /api/deployments/{deployment_id}/ws:
+    get:
+      tags:
+        - deployments
+      summary: WebSocket for real-time updates
+      description: |
+        WebSocket endpoint for real-time deployment updates.
+        Connect to receive live logs and status updates.
+
+        Authentication: JWT token must be provided as query parameter.
+      operationId: deploymentWebSocket
+      parameters:
+        - name: deployment_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: token
+          in: query
+          required: true
+          description: JWT access token
+          schema:
+            type: string
+      responses:
+        '101':
+          description: WebSocket connection established
+
+  # Provider Endpoints
+  /api/providers:
+    get:
+      tags:
+        - providers
+      summary: List credentials
+      description: List all provider credentials for the authenticated user
+      operationId: listCredentials
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: List of credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderCredentialList'
+
+    post:
+      tags:
+        - providers
+      summary: Add credential
+      description: Add a new provider credential (encrypted before storage)
+      operationId: addCredential
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProviderCredentialCreate'
+      responses:
+        '201':
+          description: Credential created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderCredential'
+
+  /api/providers/{credential_id}:
+    get:
+      tags:
+        - providers
+      summary: Get credential
+      description: Get a specific credential
+      operationId: getCredential
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: credential_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Credential details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderCredential'
+        '404':
+          description: Credential not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+    patch:
+      tags:
+        - providers
+      summary: Update credential
+      description: Update a credential's token
+      operationId: updateCredential
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: credential_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ProviderCredentialUpdate'
+      responses:
+        '200':
+          description: Credential updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderCredential'
+
+    delete:
+      tags:
+        - providers
+      summary: Revoke credential
+      description: Revoke/delete a credential
+      operationId: revokeCredential
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: credential_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Credential revoked
+
+  /api/providers/{provider}/verify:
+    post:
+      tags:
+        - providers
+      summary: Verify credentials
+      description: Verify credentials for a provider by making a test API call
+      operationId: verifyCredentials
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ProviderType'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VerifyCredentialsRequest'
+      responses:
+        '200':
+          description: Verification result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderValidationResult'
+
+  /api/providers/health:
+    get:
+      tags:
+        - providers
+      summary: Get all provider health
+      description: Get health status of all supported providers
+      operationId: getAllProviderHealth
+      responses:
+        '200':
+          description: Provider health statuses
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProviderHealth'
+
+  /api/providers/health/{provider}:
+    get:
+      tags:
+        - providers
+      summary: Get provider health
+      description: Get health status of a specific provider
+      operationId: getProviderHealth
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ProviderType'
+      responses:
+        '200':
+          description: Provider health status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProviderHealth'
+
+  /api/providers/health/{provider}/warnings:
+    get:
+      tags:
+        - providers
+      summary: Get deployment warnings
+      description: Get deployment warnings based on provider health
+      operationId: getDeploymentWarnings
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            $ref: '#/components/schemas/ProviderType'
+      responses:
+        '200':
+          description: List of warnings
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+
+  # Group Endpoints
+  /api/groups:
+    get:
+      tags:
+        - groups
+      summary: List groups
+      description: List all repository groups for the authenticated user
+      operationId: listGroups
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: List of groups
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepositoryGroupList'
+
+    post:
+      tags:
+        - groups
+      summary: Create group
+      description: Create a new repository group
+      operationId: createGroup
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RepositoryGroupCreate'
+      responses:
+        '201':
+          description: Group created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepositoryGroup'
+
+  /api/groups/{group_id}:
+    get:
+      tags:
+        - groups
+      summary: Get group
+      description: Get a specific group with its member repository IDs
+      operationId: getGroup
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: group_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Group details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepositoryGroupWithMembers'
+
+    patch:
+      tags:
+        - groups
+      summary: Update group
+      description: Update a group's name and/or members
+      operationId: updateGroup
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: group_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RepositoryGroupUpdate'
+      responses:
+        '200':
+          description: Group updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepositoryGroup'
+
+    delete:
+      tags:
+        - groups
+      summary: Delete group
+      description: Delete a repository group (does not delete repositories)
+      operationId: deleteGroup
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: group_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Group deleted
+
+  /api/groups/{group_id}/members:
+    post:
+      tags:
+        - groups
+      summary: Add member
+      description: Add a repository to a group
+      operationId: addMember
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: group_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddMemberRequest'
+      responses:
+        '200':
+          description: Member added
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepositoryGroup'
+
+  /api/groups/{group_id}/members/{repository_id}:
+    delete:
+      tags:
+        - groups
+      summary: Remove member
+      description: Remove a repository from a group
+      operationId: removeMember
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: group_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: repository_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Member removed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RepositoryGroup'
+
+  /api/groups/{group_id}/deploy:
+    post:
+      tags:
+        - groups
+      summary: Deploy group
+      description: Deploy all repositories in a group in parallel
+      operationId: deployGroup
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: group_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeployGroupRequest'
+      responses:
+        '200':
+          description: Group deployment results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchDeploymentResponse'
+
+  # Quota Endpoints
+  /api/quotas:
+    get:
+      tags:
+        - quotas
+      summary: Get quota status
+      description: Get current user's quota status
+      operationId: getQuota
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Quota information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuotaResponse'
+
+  /api/quotas/me:
+    get:
+      tags:
+        - quotas
+      summary: Get detailed quota
+      description: Get detailed quota information for the current user
+      operationId: getDetailedQuota
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Detailed quota information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserQuota'
+
+  # Webhook Endpoints
+  /api/webhooks/github:
+    post:
+      tags:
+        - webhooks
+      summary: GitHub webhook
+      description: Handle GitHub webhook events (installation, push, etc.)
+      operationId: githubWebhook
+      parameters:
+        - name: X-GitHub-Event
+          in: header
+          required: true
+          schema:
+            type: string
+        - name: X-Hub-Signature-256
+          in: header
+          schema:
+            type: string
+        - name: X-GitHub-Delivery
+          in: header
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Webhook processed
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          description: Invalid signature
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  # Infrastructure Endpoints
+  /api/infrastructure:
+    get:
+      tags:
+        - infrastructure
+      summary: Get infrastructure
+      description: Get all infrastructure states for current user
+      operationId: getInfrastructure
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: provider
+          in: query
+          description: Filter by provider
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Infrastructure states
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InfrastructureListResponse'
+
+  /api/infrastructure/summary:
+    get:
+      tags:
+        - infrastructure
+      summary: Get infrastructure summary
+      description: Get infrastructure dashboard summary for current user
+      operationId: getInfrastructureSummary
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Infrastructure summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InfrastructureDashboard'
+
+  /api/infrastructure/sync:
+    post:
+      tags:
+        - infrastructure
+      summary: Sync infrastructure
+      description: Trigger infrastructure state sync
+      operationId: syncInfrastructure
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncRequest'
+      responses:
+        '200':
+          description: Sync results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncResponse'
+
+  /api/infrastructure/drift/{deployment_id}:
+    get:
+      tags:
+        - infrastructure
+      summary: Check drift
+      description: Check for infrastructure drift in a deployment
+      operationId: checkDrift
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: deployment_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Drift check results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DriftCheckResponse'
+
+  /api/infrastructure/export:
+    post:
+      tags:
+        - infrastructure
+      summary: Export infrastructure
+      description: Export infrastructure state for backup/compliance
+      operationId: exportInfrastructure
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InfrastructureExportRequest'
+      responses:
+        '200':
+          description: Export with download URL
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InfrastructureExportResponse'
+
+  /api/infrastructure/exports:
+    get:
+      tags:
+        - infrastructure
+      summary: List exports
+      description: List previous exports
+      operationId: listExports
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            maximum: 100
+            default: 50
+      responses:
+        '200':
+          description: List of exports
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExportListResponse'
+
+  /api/infrastructure/exports/{export_id}/download:
+    get:
+      tags:
+        - infrastructure
+      summary: Download export
+      description: Download a previously created export
+      operationId: downloadExport
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: export_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Export file
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+
+  /api/infrastructure/exports/{export_id}:
+    delete:
+      tags:
+        - infrastructure
+      summary: Delete export
+      description: Delete an export
+      operationId: deleteExport
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: export_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Export deleted
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        detail:
+          type: string
+      required:
+        - detail
+
+    # Authentication Schemas
+    TokenResponse:
+      type: object
+      properties:
+        access_token:
+          type: string
+        refresh_token:
+          type: string
+        token_type:
+          type: string
+          default: bearer
+        expires_in:
+          type: integer
+      required:
+        - access_token
+        - refresh_token
+        - expires_in
+
+    UserResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        github_username:
+          type: string
+        avatar_url:
+          type: string
+          nullable: true
+        email:
+          type: string
+          nullable: true
+      required:
+        - id
+        - github_username
+
+    AuthCallbackResponse:
+      type: object
+      properties:
+        tokens:
+          $ref: '#/components/schemas/TokenResponse'
+        user:
+          $ref: '#/components/schemas/UserResponse'
+        github_app_installed:
+          type: boolean
+        github_app_installation_url:
+          type: string
+          nullable: true
+      required:
+        - tokens
+        - user
+
+    RefreshTokenRequest:
+      type: object
+      properties:
+        refresh_token:
+          type: string
+      required:
+        - refresh_token
+
+    # Repository Schemas
+    RepositoryResponse:
+      type: object
+      properties:
+        id:
+          type: integer
+        full_name:
+          type: string
+        name:
+          type: string
+        owner:
+          type: string
+        default_branch:
+          type: string
+        private:
+          type: boolean
+        html_url:
+          type: string
+        description:
+          type: string
+          nullable: true
+      required:
+        - id
+        - full_name
+        - name
+        - owner
+        - default_branch
+        - private
+        - html_url
+
+    RepositoryListResponse:
+      type: object
+      properties:
+        repositories:
+          type: array
+          items:
+            $ref: '#/components/schemas/RepositoryResponse'
+        total:
+          type: integer
+        page:
+          type: integer
+        per_page:
+          type: integer
+        has_more:
+          type: boolean
+      required:
+        - repositories
+        - total
+        - page
+        - per_page
+        - has_more
+
+    BranchResponse:
+      type: object
+      properties:
+        name:
+          type: string
+        is_default:
+          type: boolean
+      required:
+        - name
+
+    BranchListResponse:
+      type: object
+      properties:
+        branches:
+          type: array
+          items:
+            $ref: '#/components/schemas/BranchResponse'
+        default_branch:
+          type: string
+      required:
+        - branches
+        - default_branch
+
+    ProjectType:
+      type: string
+      enum:
+        - nextjs
+        - react
+        - vue
+        - static
+        - python_api
+        - go_api
+        - docker
+        - unknown
+
+    AnalysisResponse:
+      type: object
+      properties:
+        project_type:
+          $ref: '#/components/schemas/ProjectType'
+        detected_env_vars:
+          type: array
+          items:
+            type: string
+        package_manager:
+          type: string
+        node_version:
+          type: string
+          nullable: true
+        framework_version:
+          type: string
+          nullable: true
+        build_command:
+          type: string
+          nullable: true
+        output_directory:
+          type: string
+          nullable: true
+        has_database:
+          type: boolean
+        has_docker:
+          type: boolean
+        has_typescript:
+          type: boolean
+        recommended_tier:
+          type: string
+      required:
+        - project_type
+        - detected_env_vars
+        - package_manager
+
+    MonorepoAnalysisResponse:
+      type: object
+      properties:
+        is_monorepo:
+          type: boolean
+        workspace_type:
+          type: string
+          nullable: true
+        services:
+          type: array
+          items:
+            $ref: '#/components/schemas/DetectedServiceResponse'
+        shared_env_vars:
+          type: array
+          items:
+            $ref: '#/components/schemas/DetectedEnvVarResponse'
+      required:
+        - is_monorepo
+        - services
+
+    DetectedServiceResponse:
+      type: object
+      properties:
+        name:
+          type: string
+        source_dir:
+          type: string
+        project_type:
+          $ref: '#/components/schemas/ProjectType'
+        framework:
+          type: string
+          nullable: true
+        build_command:
+          type: string
+          nullable: true
+        start_command:
+          type: string
+          nullable: true
+        output_directory:
+          type: string
+          nullable: true
+        deployment_mode:
+          type: string
+        dockerfile_path:
+          type: string
+          nullable: true
+        exposed_port:
+          type: integer
+          nullable: true
+        detected_env_vars:
+          type: array
+          items:
+            $ref: '#/components/schemas/DetectedEnvVarResponse'
+        is_static:
+          type: boolean
+      required:
+        - name
+        - source_dir
+        - project_type
+        - deployment_mode
+
+    DetectedEnvVarResponse:
+      type: object
+      properties:
+        key:
+          type: string
+        classification:
+          type: string
+        default_value:
+          type: string
+          nullable: true
+        source_file:
+          type: string
+          nullable: true
+        source_line:
+          type: integer
+          nullable: true
+        is_required:
+          type: boolean
+      required:
+        - key
+        - classification
+
+    # Deployment Schemas
+    CloudProvider:
+      type: string
+      enum:
+        - digitalocean
+        - cloudflare
+
+    ScalingTier:
+      type: string
+      enum:
+        - starter
+        - basic
+        - professional
+        - production
+
+    DeploymentStatus:
+      type: string
+      enum:
+        - pending
+        - provisioning
+        - deploying
+        - live
+        - failed
+        - destroying
+        - destroyed
+        - rolling_back
+
+    DeploymentRequest:
+      type: object
+      properties:
+        repository_url:
+          type: string
+        branch:
+          type: string
+          default: main
+        provider:
+          $ref: '#/components/schemas/CloudProvider'
+        provider_credentials:
+          type: object
+          additionalProperties:
+            type: string
+        env_values:
+          type: object
+          additionalProperties:
+            type: string
+          nullable: true
+        scaling_tier:
+          $ref: '#/components/schemas/ScalingTier'
+      required:
+        - repository_url
+        - provider_credentials
+
+    DeploymentPreviewRequest:
+      type: object
+      properties:
+        repository_url:
+          type: string
+        branch:
+          type: string
+          default: main
+        provider:
+          $ref: '#/components/schemas/CloudProvider'
+        scaling_tier:
+          $ref: '#/components/schemas/ScalingTier'
+      required:
+        - repository_url
+
+    DeploymentResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        repository_url:
+          type: string
+        status:
+          $ref: '#/components/schemas/DeploymentStatus'
+        provider:
+          type: string
+        region:
+          type: string
+          nullable: true
+        live_url:
+          type: string
+          nullable: true
+        error_message:
+          type: string
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+          nullable: true
+        updated_at:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+        - id
+        - repository_url
+        - status
+        - provider
+
+    DeploymentPreviewResponse:
+      type: object
+      properties:
+        intent:
+          type: object
+        estimated_cost:
+          type: object
+          properties:
+            monthly:
+              type: number
+            hourly:
+              type: number
+            currency:
+              type: string
+        ascii_diagram:
+          type: string
+          nullable: true
+        warnings:
+          type: array
+          items:
+            type: string
+      required:
+        - intent
+        - estimated_cost
+
+    DeploymentLogResponse:
+      type: object
+      properties:
+        logs:
+          type: array
+          items:
+            type: object
+            properties:
+              message:
+                type: string
+              log_type:
+                type: string
+              timestamp:
+                type: string
+              metadata:
+                type: object
+        total:
+          type: integer
+        has_more:
+          type: boolean
+      required:
+        - logs
+        - total
+        - has_more
+
+    TaskResponse:
+      type: object
+      properties:
+        task_id:
+          type: string
+        status:
+          type: string
+        message:
+          type: string
+      required:
+        - task_id
+        - status
+        - message
+
+    TeardownResponse:
+      type: object
+      properties:
+        status:
+          type: string
+        task_id:
+          type: string
+        message:
+          type: string
+        resources_to_destroy:
+          type: array
+          items:
+            type: object
+      required:
+        - status
+        - task_id
+        - message
+
+    BatchDeploymentRequest:
+      type: object
+      properties:
+        deployments:
+          type: array
+          items:
+            type: object
+            properties:
+              repository_url:
+                type: string
+              provider:
+                type: string
+            required:
+              - repository_url
+              - provider
+      required:
+        - deployments
+
+    BatchDeploymentResponse:
+      type: object
+      properties:
+        deployment_ids:
+          type: array
+          items:
+            type: string
+        failed:
+          type: array
+          items:
+            type: object
+            properties:
+              repository_url:
+                type: string
+              error:
+                type: string
+      required:
+        - deployment_ids
+        - failed
+
+    BulkTeardownRequest:
+      type: object
+      properties:
+        deployment_ids:
+          type: array
+          items:
+            type: string
+      required:
+        - deployment_ids
+
+    BulkTeardownResponse:
+      type: object
+      properties:
+        accepted:
+          type: array
+          items:
+            type: string
+        rejected:
+          type: array
+          items:
+            type: object
+            properties:
+              id:
+                type: string
+              reason:
+                type: string
+      required:
+        - accepted
+        - rejected
+
+    MultiServiceDeploymentRequest:
+      type: object
+      properties:
+        repository_url:
+          type: string
+        branch:
+          type: string
+          default: main
+        provider:
+          $ref: '#/components/schemas/CloudProvider'
+        provider_credentials:
+          type: object
+          additionalProperties:
+            type: string
+        services:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServiceDeploymentConfig'
+        shared_env_values:
+          type: object
+          additionalProperties:
+            type: string
+      required:
+        - repository_url
+        - provider_credentials
+        - services
+
+    ServiceDeploymentConfig:
+      type: object
+      properties:
+        name:
+          type: string
+        source_dir:
+          type: string
+        project_type:
+          $ref: '#/components/schemas/ProjectType'
+        deployment_mode:
+          type: string
+        dockerfile_path:
+          type: string
+          nullable: true
+        exposed_port:
+          type: integer
+          nullable: true
+        build_command:
+          type: string
+          nullable: true
+        start_command:
+          type: string
+          nullable: true
+        env_values:
+          type: object
+          additionalProperties:
+            type: string
+        scaling_tier:
+          $ref: '#/components/schemas/ScalingTier'
+      required:
+        - name
+        - source_dir
+        - project_type
+
+    MultiServiceDeploymentResponse:
+      type: object
+      properties:
+        task_ids:
+          type: array
+          items:
+            type: string
+        services:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+        message:
+          type: string
+      required:
+        - task_ids
+        - services
+        - status
+        - message
+
+    DeploymentHistoryResponse:
+      type: object
+      properties:
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/HistoryVersionResponse'
+      required:
+        - versions
+
+    HistoryVersionResponse:
+      type: object
+      properties:
+        version:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+        commit_sha:
+          type: string
+          nullable: true
+      required:
+        - version
+        - created_at
+
+    RollbackRequest:
+      type: object
+      properties:
+        target_version:
+          type: integer
+      required:
+        - target_version
+
+    SBOMDownloadResponse:
+      type: object
+      properties:
+        download_url:
+          type: string
+        format:
+          type: string
+        package_count:
+          type: integer
+        vulnerability_summary:
+          type: object
+      required:
+        - download_url
+        - format
+
+    # Provider Schemas
+    ProviderType:
+      type: string
+      enum:
+        - digitalocean
+        - cloudflare
+
+    ProviderCredential:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        provider:
+          $ref: '#/components/schemas/ProviderType'
+        token_hint:
+          type: string
+        is_valid:
+          type: boolean
+        validated_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+      required:
+        - id
+        - provider
+        - token_hint
+        - is_valid
+
+    ProviderCredentialList:
+      type: object
+      properties:
+        credentials:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProviderCredential'
+        total:
+          type: integer
+      required:
+        - credentials
+        - total
+
+    ProviderCredentialCreate:
+      type: object
+      properties:
+        provider:
+          $ref: '#/components/schemas/ProviderType'
+        token:
+          type: string
+        account_id:
+          type: string
+          nullable: true
+      required:
+        - provider
+        - token
+
+    ProviderCredentialUpdate:
+      type: object
+      properties:
+        token:
+          type: string
+      required:
+        - token
+
+    VerifyCredentialsRequest:
+      type: object
+      properties:
+        token:
+          type: string
+        account_id:
+          type: string
+          nullable: true
+      required:
+        - token
+
+    ProviderValidationResult:
+      type: object
+      properties:
+        valid:
+          type: boolean
+        message:
+          type: string
+        account_info:
+          type: object
+          nullable: true
+      required:
+        - valid
+        - message
+
+    ProviderHealth:
+      type: object
+      properties:
+        provider:
+          $ref: '#/components/schemas/ProviderType'
+        is_healthy:
+          type: boolean
+        status:
+          type: string
+        message:
+          type: string
+        checked_at:
+          type: string
+          format: date-time
+      required:
+        - provider
+        - is_healthy
+        - status
+
+    # Group Schemas
+    RepositoryGroup:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        repository_count:
+          type: integer
+        created_at:
+          type: string
+          format: date-time
+      required:
+        - id
+        - name
+        - repository_count
+
+    RepositoryGroupList:
+      type: object
+      properties:
+        groups:
+          type: array
+          items:
+            $ref: '#/components/schemas/RepositoryGroup'
+        total:
+          type: integer
+      required:
+        - groups
+        - total
+
+    RepositoryGroupCreate:
+      type: object
+      properties:
+        name:
+          type: string
+        repository_ids:
+          type: array
+          items:
+            type: string
+      required:
+        - name
+
+    RepositoryGroupUpdate:
+      type: object
+      properties:
+        name:
+          type: string
+          nullable: true
+        repository_ids:
+          type: array
+          items:
+            type: string
+          nullable: true
+
+    RepositoryGroupWithMembers:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        repository_ids:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+      required:
+        - id
+        - name
+        - repository_ids
+
+    AddMemberRequest:
+      type: object
+      properties:
+        repository_id:
+          type: string
+      required:
+        - repository_id
+
+    DeployGroupRequest:
+      type: object
+      properties:
+        provider:
+          type: string
+        provider_credentials:
+          type: object
+          additionalProperties:
+            type: string
+      required:
+        - provider
+        - provider_credentials
+
+    # Quota Schemas
+    QuotaResponse:
+      type: object
+      properties:
+        tier:
+          type: string
+        deployments:
+          type: object
+          properties:
+            used:
+              type: integer
+            limit:
+              oneOf:
+                - type: integer
+                - type: string
+            remaining:
+              oneOf:
+                - type: integer
+                - type: string
+        repositories:
+          type: object
+          properties:
+            used:
+              type: integer
+            limit:
+              oneOf:
+                - type: integer
+                - type: string
+        concurrent_deployments:
+          type: object
+          properties:
+            active:
+              type: integer
+            limit:
+              oneOf:
+                - type: integer
+                - type: string
+        reset_at:
+          type: string
+          nullable: true
+        warning:
+          type: string
+          nullable: true
+      required:
+        - tier
+        - deployments
+        - repositories
+        - concurrent_deployments
+
+    UserQuota:
+      type: object
+      properties:
+        tier:
+          type: string
+        deployments_used:
+          type: integer
+        deployments_limit:
+          type: integer
+        deployments_remaining:
+          type: integer
+        repositories_used:
+          type: integer
+        repositories_limit:
+          type: integer
+        concurrent_deployments_active:
+          type: integer
+        concurrent_deployments_limit:
+          type: integer
+        reset_at:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+        - tier
+
+    # Infrastructure Schemas
+    InfrastructureListResponse:
+      type: object
+      properties:
+        states:
+          type: array
+          items:
+            type: object
+        total:
+          type: integer
+      required:
+        - states
+        - total
+
+    InfrastructureDashboard:
+      type: object
+      properties:
+        providers:
+          type: array
+          items:
+            $ref: '#/components/schemas/ProviderSummary'
+        total_deployments:
+          type: integer
+        total_resources:
+          type: integer
+        healthy_resources:
+          type: integer
+        drift_count:
+          type: integer
+        last_synced_at:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+        - providers
+        - total_deployments
+        - total_resources
+        - healthy_resources
+        - drift_count
+
+    ProviderSummary:
+      type: object
+      properties:
+        provider:
+          type: string
+        resource_count:
+          type: integer
+        healthy_count:
+          type: integer
+        deployment_count:
+          type: integer
+      required:
+        - provider
+        - resource_count
+        - healthy_count
+        - deployment_count
+
+    SyncRequest:
+      type: object
+      properties:
+        deployment_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          nullable: true
+        force:
+          type: boolean
+          default: false
+
+    SyncResponse:
+      type: object
+      properties:
+        synced_count:
+          type: integer
+        errors:
+          type: array
+          items:
+            type: object
+        synced_at:
+          type: string
+          format: date-time
+      required:
+        - synced_count
+        - errors
+        - synced_at
+
+    DriftCheckResponse:
+      type: object
+      properties:
+        deployment_id:
+          type: string
+        has_drift:
+          type: boolean
+        checked_at:
+          type: string
+          format: date-time
+        differences:
+          type: array
+          items:
+            type: object
+            properties:
+              field:
+                type: string
+              expected:
+                type: string
+              actual:
+                type: string
+      required:
+        - deployment_id
+        - has_drift
+        - checked_at
+        - differences
+
+    InfrastructureExportRequest:
+      type: object
+      properties:
+        format:
+          type: string
+          enum: [json, terraform]
+          default: json
+        deployment_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          nullable: true
+
+    InfrastructureExportResponse:
+      type: object
+      properties:
+        export_url:
+          type: string
+        metadata:
+          type: object
+          properties:
+            exported_at:
+              type: string
+            format:
+              type: string
+            size_bytes:
+              type: integer
+      required:
+        - export_url
+        - metadata
+
+    ExportListResponse:
+      type: object
+      properties:
+        exports:
+          type: array
+          items:
+            type: object
+        total:
+          type: integer
+      required:
+        - exports
+        - total
+
+security:
+  - bearerAuth: []

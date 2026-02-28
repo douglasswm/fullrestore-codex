@@ -1,0 +1,12 @@
+# ESLint ignore patterns
+node_modules/
+.next/
+out/
+build/
+dist/
+coverage/
+*.min.js
+*.config.js
+*.config.ts
+playwright-report/
+test-results/

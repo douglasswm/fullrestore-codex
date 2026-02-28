@@ -1,0 +1,207 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    /* Light mode - Greptile-inspired warm cream aesthetic */
+    --background: 48 33% 96%; /* #f5f5f0 warm cream */
+    --foreground: 220 15% 15%; /* Near-black text */
+    --card: 0 0% 100%; /* Pure white */
+    --card-foreground: 220 15% 15%;
+    --primary: 152 80% 28%; /* #0f7d4d forest green */
+    --primary-foreground: 0 0% 100%;
+    --secondary: 48 15% 94%; /* Warm off-white */
+    --secondary-foreground: 220 15% 15%;
+    --muted: 48 15% 94%;
+    --muted-foreground: 220 9% 46%;
+    --destructive: 0 84% 60%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 48 15% 88%; /* Warm border */
+    --input: 48 15% 88%;
+    --ring: 152 80% 28%;
+    --radius: 0;
+
+    /* Sidebar - Dark forest theme */
+    --sidebar-bg: 150 20% 12%; /* Dark forest #1a2b1a */
+    --sidebar-hover: 150 20% 18%; /* Hover state */
+    --sidebar-text: 150 10% 55%; /* Muted text */
+    --sidebar-text-active: 0 0% 100%; /* White */
+    --sidebar-accent: 142 71% 45%; /* Green #22c55e */
+    --sidebar-border: 150 15% 20%; /* Border */
+    --sidebar-label: 150 10% 40%; /* Section labels */
+  }
+
+  .dark {
+    --background: 220 15% 8%;
+    --foreground: 48 33% 96%;
+    --card: 220 15% 10%;
+    --card-foreground: 48 33% 96%;
+    --primary: 152 90% 45%; /* Brighter green for dark */
+    --primary-foreground: 220 15% 8%;
+    --secondary: 220 10% 15%;
+    --secondary-foreground: 48 33% 96%;
+    --muted: 220 10% 15%;
+    --muted-foreground: 220 5% 65%;
+    --destructive: 0 62.8% 50%;
+    --destructive-foreground: 0 0% 98%;
+    --border: 220 10% 20%;
+    --input: 220 10% 20%;
+    --ring: 152 90% 45%;
+
+    /* Sidebar stays dark in both modes */
+    --sidebar-bg: 150 20% 8%;
+    --sidebar-hover: 150 20% 14%;
+  }
+}
+
+@layer base {
+  * {
+    border-color: hsl(var(--border));
+  }
+
+  body {
+    background-color: hsl(var(--background));
+    color: hsl(var(--foreground));
+    font-feature-settings:
+      "rlig" 1,
+      "calt" 1;
+  }
+
+  /* Smooth scrolling */
+  html {
+    scroll-behavior: smooth;
+  }
+
+  /* Custom scrollbar for dark mode */
+  .dark ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .dark ::-webkit-scrollbar-track {
+    background: hsl(240 10% 6%);
+  }
+
+  .dark ::-webkit-scrollbar-thumb {
+    background: hsl(240 5% 25%);
+  }
+
+  .dark ::-webkit-scrollbar-thumb:hover {
+    background: hsl(240 5% 35%);
+  }
+
+  /* Selection color - forest green */
+  ::selection {
+    background-color: rgba(15, 125, 77, 0.2);
+    color: inherit;
+  }
+}
+
+@layer components {
+  /* Terminal window component - used for code/log display */
+  .terminal-window {
+    @apply relative overflow-hidden border border-gray-800 bg-gray-900;
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.3);
+  }
+
+  .terminal-header {
+    @apply flex items-center gap-2 border-b border-gray-800 bg-gray-900 px-4 py-3;
+  }
+
+  .terminal-dot {
+    @apply h-3 w-3 rounded-full;
+  }
+
+  .terminal-dot-red {
+    @apply bg-red-500;
+  }
+  .terminal-dot-yellow {
+    @apply bg-yellow-500;
+  }
+  .terminal-dot-green {
+    @apply bg-forest-500;
+  }
+
+  .terminal-body {
+    @apply p-4 font-mono text-sm leading-relaxed text-gray-100;
+  }
+
+  .terminal-prompt {
+    @apply text-forest-400;
+  }
+
+  .terminal-cursor {
+    @apply inline-block h-5 w-2 animate-cursor-blink bg-forest-400;
+  }
+
+  .code-line-number {
+    @apply select-none text-gray-500;
+    min-width: 2rem;
+  }
+}
+
+@layer utilities {
+  /* Status colors - deployment specific */
+  .status-pending {
+    @apply text-gray-500;
+  }
+
+  .status-provisioning,
+  .status-deploying,
+  .status-analyzing {
+    @apply text-blue-600;
+  }
+
+  .status-live,
+  .status-completed {
+    @apply text-forest-600;
+  }
+
+  .status-failed {
+    @apply text-red-600;
+  }
+
+  .status-destroying,
+  .status-destroyed {
+    @apply text-amber-600;
+  }
+
+  /* Log styling */
+  .log-stdout {
+    @apply text-gray-300;
+  }
+
+  .log-stderr {
+    @apply text-red-400;
+  }
+
+  .log-system {
+    @apply italic text-blue-400;
+  }
+
+  /* ASCII diagram styling */
+  .ascii-diagram {
+    font-family: var(--font-geist-mono), monospace;
+    white-space: pre;
+    line-height: 1.2;
+    font-size: 12px;
+    @apply text-forest-400;
+  }
+}
+
+/* Reduced motion preferences */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .scanline-overlay {
+    display: none;
+  }
+}

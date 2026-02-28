@@ -1,0 +1,207 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:16-alpine
+    container_name: fullrestore-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fullrestore -d fullrestore"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - fullrestore-network
+
+  # Redis for Celery and caching
+  redis:
+    image: redis:7-alpine
+    container_name: fullrestore-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - fullrestore-network
+
+  # MinIO (S3-compatible storage for development)
+  minio:
+    image: minio/minio:latest
+    container_name: fullrestore-minio
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - fullrestore-network
+
+  # FastAPI Backend
+  api:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.api
+    container_name: fullrestore-api
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      - REDIS_URL=redis://redis:6379/0
+      - S3_ENDPOINT_URL=http://minio:9000
+      - S3_ACCESS_KEY=${MINIO_ROOT_USER}
+      - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD}
+      - S3_BUCKET_TFSTATE=fullrestore-tfstate
+      - S3_BUCKET_SBOMS=fullrestore-sboms
+      - CREDENTIAL_ENCRYPTION_KEY=${CREDENTIAL_ENCRYPTION_KEY}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      - ENVIRONMENT=development
+      - LOG_LEVEL=DEBUG
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../../backend/src:/app/src:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - fullrestore-network
+
+  # Celery Worker
+  worker:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.worker
+    container_name: fullrestore-worker
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      - REDIS_URL=redis://redis:6379/0
+      - S3_ENDPOINT_URL=http://minio:9000
+      - S3_ACCESS_KEY=${MINIO_ROOT_USER}
+      - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD}
+      - S3_BUCKET_TFSTATE=fullrestore-tfstate
+      - S3_BUCKET_SBOMS=fullrestore-sboms
+      - CREDENTIAL_ENCRYPTION_KEY=${CREDENTIAL_ENCRYPTION_KEY}
+      - JWT_SECRET_KEY=${JWT_SECRET_KEY}
+      - ENVIRONMENT=development
+      - LOG_LEVEL=DEBUG
+    # Security hardening
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=100m
+    volumes:
+      - ../../backend/src:/app/src:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - fullrestore-network
+
+  # Sandbox execution container (spawns child containers for Terraform)
+  # SECURITY NOTE: In production, use Firecracker microVMs instead
+  # (sandbox_runtime=firecracker in settings) or run sandbox on isolated
+  # nodes with gVisor. Never expose sandbox container to untrusted networks.
+  sandbox:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/Dockerfile.sandbox
+    container_name: fullrestore-sandbox
+    # REMOVED: privileged: true - use minimal capabilities instead
+    # Minimal capabilities required for Docker-in-Docker
+    cap_add:
+      - SYS_ADMIN
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+      - seccomp:unconfined  # Required for DinD
+    # Resource limits
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+          pids: 200
+    environment:
+      - S3_ENDPOINT_URL=http://minio:9000
+      - S3_ACCESS_KEY=${MINIO_ROOT_USER}
+      - S3_SECRET_KEY=${MINIO_ROOT_PASSWORD}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro  # READ-ONLY
+      - sandbox_workspace:/workspace
+    networks:
+      - fullrestore-network
+
+  # Next.js Frontend (development)
+  frontend:
+    image: node:20-alpine
+    container_name: fullrestore-frontend
+    working_dir: /app
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8000
+    ports:
+      - "3000:3000"
+    volumes:
+      - ../../frontend:/app
+      - frontend_node_modules:/app/node_modules
+    command: sh -c "npm install && npm run dev"
+    depends_on:
+      - api
+    networks:
+      - fullrestore-network
+
+  # ===========================================================================
+  # Atlantis - REMOVED (Migrated to Native GitOps)
+  # ===========================================================================
+  # Atlantis has been removed because it only supports 1 GitHub App installation,
+  # but FullRestore is a multi-tenant SaaS where each user installs the GitHub
+  # App on their own org/repos (N installations).
+  #
+  # The Native GitOps workflow in webhooks.py handles:
+  # - PR opened/synchronized -> plan_deployment_task
+  # - PR merged -> apply_deployment_task
+  # - 'fullrestore plan' comment -> plan_deployment_task
+  # - 'fullrestore apply' comment -> apply_deployment_task
+  # ===========================================================================
+  # atlantis:
+  #   image: ghcr.io/runatlantis/atlantis:v0.28.0
+  #   container_name: fullrestore-atlantis
+  #   ...removed...
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+  sandbox_workspace:
+  frontend_node_modules:
+
+networks:
+  fullrestore-network:
+    driver: bridge

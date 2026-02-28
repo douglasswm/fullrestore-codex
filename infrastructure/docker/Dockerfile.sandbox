@@ -1,0 +1,89 @@
+# FullRestore Sandbox Dockerfile
+# Ephemeral execution environment for OpenTofu/Terraform
+
+FROM ubuntu:22.04 AS base
+
+# Avoid interactive prompts
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install system dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    ca-certificates \
+    gnupg \
+    git \
+    unzip \
+    jq \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install Docker CLI for container management
+RUN install -m 0755 -d /etc/apt/keyrings \
+    && curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg \
+    && chmod a+r /etc/apt/keyrings/docker.gpg \
+    && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu jammy stable" > /etc/apt/sources.list.d/docker.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends docker-ce-cli \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install OpenTofu
+ARG OPENTOFU_VERSION=1.6.0
+RUN curl -fsSL https://get.opentofu.org/install-opentofu.sh -o install-opentofu.sh \
+    && chmod +x install-opentofu.sh \
+    && ./install-opentofu.sh --install-method deb \
+    && rm install-opentofu.sh
+
+# Install security scanning tools
+# Gitleaks - Secret detection
+ARG GITLEAKS_VERSION=8.18.1
+RUN curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz | tar -xz -C /usr/local/bin gitleaks
+
+# Trivy - Vulnerability scanner
+RUN curl -fsSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+
+# Checkov - IaC security
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pip \
+    && pip3 install --no-cache-dir checkov \
+    && rm -rf /var/lib/apt/lists/*
+
+# Syft - SBOM generator
+ARG SYFT_VERSION=0.100.0
+RUN curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin
+
+# AWS CLI v2 - Required for S3 backend state storage
+# Detect architecture and download appropriate version
+RUN ARCH=$(dpkg --print-architecture) && \
+    if [ "$ARCH" = "amd64" ]; then \
+        curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"; \
+    else \
+        curl "https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip" -o "awscliv2.zip"; \
+    fi && \
+    unzip awscliv2.zip && \
+    ./aws/install && \
+    rm -rf awscliv2.zip aws
+
+# Create workspace directory
+WORKDIR /workspace
+
+# Create non-root user for sandbox execution
+RUN groupadd --gid 1000 sandbox && \
+    useradd --uid 1000 --gid sandbox --shell /bin/bash --create-home sandbox
+
+# Set up permissions
+RUN chown -R sandbox:sandbox /workspace
+
+# Copy entrypoint script and ensure it's executable
+COPY --chmod=755 infrastructure/docker/sandbox-entrypoint.sh /entrypoint.sh
+
+# Default to non-root user
+USER sandbox
+
+# Verify installations
+RUN tofu version && \
+    gitleaks version && \
+    trivy version && \
+    checkov --version && \
+    syft version && \
+    aws --version
+
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["sleep", "infinity"]

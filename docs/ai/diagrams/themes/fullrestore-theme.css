@@ -1,0 +1,287 @@
+/**
+ * FullRestore Beautiful-Mermaid Theme
+ *
+ * Based on Tokyo Night color palette with beautiful-mermaid's
+ * two-color foundation system principles.
+ *
+ * Core Colors:
+ * - bg: #1a1b26 (background)
+ * - fg: #c0caf5 (foreground)
+ *
+ * Derived Colors (via beautiful-mermaid color-mixing):
+ * - text: 100% fg intensity
+ * - secondary-text: 60% blend toward bg
+ * - edge-labels: 40% blend
+ * - connectors: 30% blend
+ * - node-fills: 3% blend
+ * - node-strokes: 20% blend
+ *
+ * @see https://github.com/lukilabs/beautiful-mermaid
+ */
+
+:root {
+  /* Base colors */
+  --fr-bg: #1a1b26;
+  --fr-fg: #c0caf5;
+
+  /* Accent colors */
+  --fr-accent: #7aa2f7;
+  --fr-accent-secondary: #bb9af7;
+  --fr-success: #9ece6a;
+  --fr-warning: #e0af68;
+  --fr-error: #f7768e;
+  --fr-info: #7dcfff;
+
+  /* Derived colors */
+  --fr-muted: #565f89;
+  --fr-surface: #24283b;
+  --fr-border: #414868;
+  --fr-highlight: #292e42;
+
+  /* Semantic colors for diagrams */
+  --fr-control-plane: #7aa2f7;
+  --fr-cognitive-plane: #bb9af7;
+  --fr-synthesis-plane: #9ece6a;
+  --fr-execution-plane: #e0af68;
+
+  /* Security scanner colors */
+  --fr-scanner-gitleaks: #f7768e;
+  --fr-scanner-trivy: #7dcfff;
+  --fr-scanner-checkov: #9ece6a;
+  --fr-scanner-opa: #bb9af7;
+  --fr-scanner-sbom: #e0af68;
+}
+
+/* ===========================================
+   Mermaid Diagram Overrides
+   =========================================== */
+
+.mermaid {
+  background-color: var(--fr-bg);
+  color: var(--fr-fg);
+  font-family: 'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+/* Flowchart nodes */
+.node rect,
+.node circle,
+.node ellipse,
+.node polygon,
+.node path {
+  fill: var(--fr-surface);
+  stroke: var(--fr-border);
+  stroke-width: 1px;
+}
+
+.node .label {
+  color: var(--fr-fg);
+  fill: var(--fr-fg);
+}
+
+/* Subgraph styling */
+.cluster rect {
+  fill: var(--fr-highlight);
+  stroke: var(--fr-border);
+  stroke-width: 1px;
+  rx: 8px;
+  ry: 8px;
+}
+
+.cluster .label {
+  fill: var(--fr-muted);
+  font-weight: 600;
+}
+
+/* Edge/arrow styling */
+.edgePath .path {
+  stroke: var(--fr-muted);
+  stroke-width: 1.5px;
+}
+
+.edgeLabel {
+  background-color: var(--fr-bg);
+  color: var(--fr-muted);
+}
+
+marker#arrowhead path {
+  fill: var(--fr-muted);
+}
+
+/* ===========================================
+   Plane-specific colors
+   =========================================== */
+
+/* Control Plane */
+.control-plane rect,
+.cluster[id*="Control"] rect {
+  fill: color-mix(in srgb, var(--fr-control-plane) 10%, var(--fr-bg));
+  stroke: var(--fr-control-plane);
+}
+
+/* Cognitive Plane */
+.cognitive-plane rect,
+.cluster[id*="Cognitive"] rect {
+  fill: color-mix(in srgb, var(--fr-cognitive-plane) 10%, var(--fr-bg));
+  stroke: var(--fr-cognitive-plane);
+}
+
+/* Synthesis Plane */
+.synthesis-plane rect,
+.cluster[id*="Synthesis"] rect {
+  fill: color-mix(in srgb, var(--fr-synthesis-plane) 10%, var(--fr-bg));
+  stroke: var(--fr-synthesis-plane);
+}
+
+/* Execution Plane */
+.execution-plane rect,
+.cluster[id*="Execution"] rect {
+  fill: color-mix(in srgb, var(--fr-execution-plane) 10%, var(--fr-bg));
+  stroke: var(--fr-execution-plane);
+}
+
+/* ===========================================
+   Security Scanner Colors
+   =========================================== */
+
+.scanner-gitleaks rect { stroke: var(--fr-scanner-gitleaks); }
+.scanner-trivy rect { stroke: var(--fr-scanner-trivy); }
+.scanner-checkov rect { stroke: var(--fr-scanner-checkov); }
+.scanner-opa rect { stroke: var(--fr-scanner-opa); }
+.scanner-sbom rect { stroke: var(--fr-scanner-sbom); }
+
+/* ===========================================
+   Sequence Diagram
+   =========================================== */
+
+.sequenceDiagram {
+  background-color: var(--fr-bg);
+}
+
+.actor {
+  fill: var(--fr-surface);
+  stroke: var(--fr-border);
+}
+
+.actor-line {
+  stroke: var(--fr-muted);
+}
+
+.messageLine0,
+.messageLine1 {
+  stroke: var(--fr-accent);
+}
+
+.messageText {
+  fill: var(--fr-fg);
+}
+
+.activation0,
+.activation1 {
+  fill: var(--fr-highlight);
+  stroke: var(--fr-border);
+}
+
+.note {
+  fill: var(--fr-surface);
+  stroke: var(--fr-border);
+}
+
+.noteText {
+  fill: var(--fr-fg);
+}
+
+/* ===========================================
+   Class Diagram
+   =========================================== */
+
+.classGroup rect {
+  fill: var(--fr-surface);
+  stroke: var(--fr-border);
+}
+
+.classGroup .title {
+  fill: var(--fr-accent);
+}
+
+.classGroup line {
+  stroke: var(--fr-border);
+}
+
+/* ===========================================
+   ERD (Entity Relationship)
+   =========================================== */
+
+.entityBox {
+  fill: var(--fr-surface);
+  stroke: var(--fr-border);
+}
+
+.entityLabel {
+  fill: var(--fr-fg);
+}
+
+.relationshipLine {
+  stroke: var(--fr-muted);
+}
+
+.relationshipLabel {
+  fill: var(--fr-muted);
+}
+
+/* ===========================================
+   C4 Context Diagram
+   =========================================== */
+
+.person rect {
+  fill: var(--fr-accent);
+  stroke: var(--fr-accent);
+}
+
+.system rect {
+  fill: var(--fr-surface);
+  stroke: var(--fr-accent);
+}
+
+.external_system rect {
+  fill: var(--fr-highlight);
+  stroke: var(--fr-muted);
+  stroke-dasharray: 4;
+}
+
+/* ===========================================
+   State Diagram
+   =========================================== */
+
+.stateGroup rect {
+  fill: var(--fr-surface);
+  stroke: var(--fr-border);
+}
+
+.stateGroup .title {
+  fill: var(--fr-fg);
+}
+
+.state-start,
+.state-end {
+  fill: var(--fr-accent);
+}
+
+/* ===========================================
+   Status Colors
+   =========================================== */
+
+.success { fill: var(--fr-success); }
+.warning { fill: var(--fr-warning); }
+.error { fill: var(--fr-error); }
+.info { fill: var(--fr-info); }
+
+/* Blocking decision */
+.decision-block rect {
+  fill: var(--fr-error);
+  stroke: var(--fr-error);
+}
+
+.decision-pass rect {
+  fill: var(--fr-success);
+  stroke: var(--fr-success);
+}

@@ -1,0 +1,43 @@
+# Atlantis repository configuration
+# See: https://www.runatlantis.io/docs/server-side-repo-config.html
+#
+# This configuration controls how Atlantis handles PR-based Terraform workflows
+# for FullRestore GitOps deployments.
+
+repos:
+  # Match all repos but restrict to fullrestore directories
+  - id: /.*/
+    branch: /.*/
+    repo_config_file: atlantis.yaml
+    allowed_overrides:
+      - apply_requirements
+      - workflow
+    allow_custom_workflows: false
+
+    # Auto-plan on PR open/update
+    autoplan:
+      when_modified:
+        - "terraform/fullrestore/**/*.tf"
+        - "terraform/fullrestore/**/*.tfvars"
+      enabled: true
+
+    # Require approval before apply
+    apply_requirements:
+      - approved
+
+workflows:
+  default:
+    plan:
+      steps:
+        - init:
+            extra_args:
+              - "-input=false"
+        - plan:
+            extra_args:
+              - "-input=false"
+    apply:
+      steps:
+        - apply:
+            extra_args:
+              - "-input=false"
+              - "-auto-approve"
