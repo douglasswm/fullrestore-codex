@@ -12,7 +12,8 @@ each deployment.
 import hashlib
 import hmac
 import json
-from unittest.mock import MagicMock, patch
+import os
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -21,12 +22,21 @@ from fastapi.testclient import TestClient
 @pytest.fixture
 def mock_settings():
     """Mock application settings."""
-    with patch("src.api.webhooks.get_settings") as mock:
-        settings = MagicMock()
-        settings.github_webhook_secret = "test-webhook-secret"
-        settings.is_development = True
-        mock.return_value = settings
-        yield settings
+    env_vars = {
+        "ENVIRONMENT": "development",
+        "DEBUG": "true",
+        "DATABASE_URL": "postgresql+asyncpg://test:test@localhost:5432/test",
+        "REDIS_URL": "redis://localhost:6379/0",
+        "JWT_SECRET_KEY": "test-secret-key-that-is-32-bytes!",
+        "CREDENTIAL_ENCRYPTION_KEY": "test-encryption-key-32-bytes!!!!",
+        "GITHUB_WEBHOOK_SECRET": "test-webhook-secret",
+    }
+    with patch.dict(os.environ, env_vars, clear=False):
+        from src.config.settings import get_settings
+
+        get_settings.cache_clear()
+        yield get_settings()
+        get_settings.cache_clear()
 
 
 @pytest.fixture

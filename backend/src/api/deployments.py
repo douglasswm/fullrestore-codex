@@ -23,7 +23,6 @@ from src.models.deployment import (
     BatchDeploymentRequest,
     BatchDeploymentResponse,
     DeploymentStatus,
-    PullRequestStatus,
 )
 from src.models.deployment_intent import (
     DeploymentIntent,
@@ -37,6 +36,7 @@ from src.models.project_type import ProjectType
 from src.services.analysis_service import analysis_service
 from src.services.baml_cognitive_service import get_cognitive_service
 from src.services.cognitive_service import cognitive_service
+from src.services.deployment_pr_service import DeploymentPRError, deployment_pr_service
 from src.services.deployment_service import deployment_service
 from src.services.execution_service import execution_service
 from src.services.github_service import github_service
@@ -2703,8 +2703,6 @@ async def get_deployment_pr(
 
     Returns PR information, changed files, and Atlantis plan output.
     """
-    from src.services.gitops_service import gitops_service
-
     # Resolve user_id to database UUID
     user_uuid = await current_user.get_db_user_id()
     if not user_uuid:
@@ -2712,105 +2710,28 @@ async def get_deployment_pr(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found",
         )
-
-    # Get deployment
-    deployment = await deployment_service.get_deployment(deployment_id)
-    if not deployment:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Deployment not found",
+    try:
+        result = await deployment_pr_service.get_pr_review(
+            deployment_id=deployment_id,
+            user_uuid=user_uuid,
+            github_username=current_user.github_username,
         )
-
-    if deployment.user_id != user_uuid:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
-
-    # Check if this is a GitOps deployment
-    # Note: We check the database row for use_gitops since DeploymentRecord doesn't have it yet
-    from uuid import UUID
-
-    from src.repositories.deployment_repository import deployment_repository
-
-    db_deployment = await deployment_repository.get_by_id(UUID(deployment_id))
-    if not db_deployment or not db_deployment.get("use_gitops"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Not a GitOps deployment",
-        )
-
-    pr_number = db_deployment.get("pull_request_number")
-    if not pr_number:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No PR associated with this deployment",
-        )
-
-    # Get GitHub App installation token for repository access
-    if not current_user.github_username:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="GitHub authentication required",
-        )
-
-    installation = await github_service.get_installation_for_user(current_user.github_username)
-    if not installation:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="GitHub App not installed",
-        )
-
-    installation_id = installation["id"]
-    access_token = await github_service.get_installation_access_token(installation_id)
-
-    # Get repo full name from repository
-    from src.config.database import get_db
-
-    async with get_db() as conn:
-        repo_row = await conn.fetchrow(
-            "SELECT github_full_name FROM repositories WHERE id = $1",
-            deployment.repository_id,
-        )
-    if not repo_row:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Repository not found",
-        )
-    repo_full_name = repo_row["github_full_name"]
-
-    # Get PR details
-    pr_details = await gitops_service.get_pr_details(
-        repo_full_name=repo_full_name,
-        pull_number=pr_number,
-        access_token=access_token,
-    )
-
-    # Format files
-    files = [
-        PRFileResponse(
-            filename=f["filename"],
-            status=f["status"],
-            additions=f["additions"],
-            deletions=f["deletions"],
-            patch=f.get("patch"),
-        )
-        for f in pr_details["files"]
-    ]
-
-    # Parse Atlantis plan from comments if available
-    plan_output = None
-    last_plan = db_deployment.get("last_plan_output")
-    if last_plan:
-        plan_output = _parse_plan_output(last_plan)
+    except DeploymentPRError as exc:
+        status_code = {
+            "not_found": status.HTTP_404_NOT_FOUND,
+            "forbidden": status.HTTP_403_FORBIDDEN,
+            "bad_request": status.HTTP_400_BAD_REQUEST,
+            "unauthorized": status.HTTP_401_UNAUTHORIZED,
+        }.get(exc.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        raise HTTPException(status_code=status_code, detail=exc.message) from exc
 
     return PRReviewResponse(
-        pr_number=pr_number,
-        pr_url=db_deployment.get("pull_request_url", ""),
-        pr_title=pr_details["pr"]["title"],
-        pr_status=pr_details["pr"]["state"],
-        files=files,
-        plan_output=plan_output,
+        pr_number=result["pr_number"],
+        pr_url=result["pr_url"],
+        pr_title=result["pr_title"],
+        pr_status=result["pr_status"],
+        files=[PRFileResponse(**file_data) for file_data in result["files"]],
+        plan_output=PlanOutputResponse(**result["plan_output"]) if result["plan_output"] else None,
     )
 
 
@@ -2823,11 +2744,6 @@ async def approve_deployment_pr(
 
     This triggers Atlantis to run `terraform apply`.
     """
-    from uuid import UUID
-
-    from src.repositories.deployment_repository import deployment_repository
-    from src.services.gitops_service import gitops_service
-
     # Resolve user_id to database UUID
     user_uuid = await current_user.get_db_user_id()
     if not user_uuid:
@@ -2835,119 +2751,37 @@ async def approve_deployment_pr(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User not found",
         )
-
-    # Get deployment
-    deployment = await deployment_service.get_deployment(deployment_id)
-    if not deployment:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Deployment not found",
-        )
-
-    if deployment.user_id != user_uuid:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Access denied",
-        )
-
-    # Get full deployment from DB for GitOps fields
-    db_deployment = await deployment_repository.get_by_id(UUID(deployment_id))
-    if not db_deployment or not db_deployment.get("use_gitops"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Not a GitOps deployment",
-        )
-
-    pr_number = db_deployment.get("pull_request_number")
-    if not pr_number:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No PR associated with this deployment",
-        )
-
-    # Get GitHub App installation token
-    if not current_user.github_username:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="GitHub authentication required",
-        )
-
-    installation = await github_service.get_installation_for_user(current_user.github_username)
-    if not installation:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="GitHub App not installed",
-        )
-
-    installation_id = installation["id"]
-    access_token = await github_service.get_installation_access_token(installation_id)
-
-    # Get repo full name
-    from src.config.database import get_db
-
-    async with get_db() as conn:
-        repo_row = await conn.fetchrow(
-            "SELECT github_full_name FROM repositories WHERE id = $1",
-            deployment.repository_id,
-        )
-    if not repo_row:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Repository not found",
-        )
-    repo_full_name = repo_row["github_full_name"]
-
     try:
-        # Check if PR is mergeable
-        pr_details = await gitops_service.get_pr_details(
-            repo_full_name=repo_full_name,
-            pull_number=pr_number,
-            access_token=access_token,
-        )
-        if pr_details.get("pr", {}).get("mergeable") is False:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="PR is not mergeable (conflicts or checks failed). Please review on GitHub.",
-            )
-
-        # Merge PR (triggers Atlantis apply)
-        result = await gitops_service.approve_and_merge(
-            repo_full_name=repo_full_name,
-            pull_number=pr_number,
-            access_token=access_token,
-        )
-
-        # Update deployment status
-        await deployment_service.update_gitops_fields(
+        result = await deployment_pr_service.approve_and_merge_pr(
             deployment_id=deployment_id,
-            pull_request_status=PullRequestStatus.MERGED.value,
+            user_uuid=user_uuid,
+            github_username=current_user.github_username,
+            actor_user_id=current_user.user_id,
         )
-        await deployment_service.update_deployment_status(
-            deployment_id=deployment_id,
-            status=DeploymentStatus.DEPLOYING,
-        )
+    except DeploymentPRError as exc:
+        status_code = {
+            "not_found": status.HTTP_404_NOT_FOUND,
+            "forbidden": status.HTTP_403_FORBIDDEN,
+            "bad_request": status.HTTP_400_BAD_REQUEST,
+            "conflict": status.HTTP_409_CONFLICT,
+            "unauthorized": status.HTTP_401_UNAUTHORIZED,
+            "internal": status.HTTP_500_INTERNAL_SERVER_ERROR,
+        }.get(exc.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        raise HTTPException(status_code=status_code, detail=exc.message) from exc
 
-        logger.info(
-            f"PR #{pr_number} merged for deployment {deployment_id}",
-            extra={
-                "deployment_id": deployment_id,
-                "pr_number": pr_number,
-                "user_id": current_user.user_id,
-            },
-        )
-
-        return PRApproveResponse(
-            success=True,
-            merge_sha=result.get("sha"),
-            message="PR merged successfully. Atlantis will apply the changes.",
-        )
-
-    except Exception as e:
-        logger.error(f"Failed to merge PR: {e}")
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Failed to merge PR: {sanitize_error(e, 'github')}",
-        ) from e
+    logger.info(
+        "PR merged for deployment",
+        extra={
+            "deployment_id": deployment_id,
+            "user_id": current_user.user_id,
+            "merge_sha": result.get("merge_sha"),
+        },
+    )
+    return PRApproveResponse(
+        success=bool(result.get("success")),
+        merge_sha=result.get("merge_sha"),
+        message=result.get("message", "PR merged successfully."),
+    )
 
 
 def _parse_plan_output(plan_text: str) -> PlanOutputResponse:
@@ -2959,26 +2793,11 @@ def _parse_plan_output(plan_text: str) -> PlanOutputResponse:
     Returns:
         Parsed plan output with counts
     """
-    import re
-
-    add = 0
-    change = 0
-    destroy = 0
-
-    # Look for the plan summary line
-    # E.g., "Plan: 2 to add, 1 to change, 0 to destroy."
-    match = re.search(
-        r"Plan:\s*(\d+)\s*to add,\s*(\d+)\s*to change,\s*(\d+)\s*to destroy",
-        plan_text,
-    )
-    if match:
-        add = int(match.group(1))
-        change = int(match.group(2))
-        destroy = int(match.group(3))
+    parsed = deployment_pr_service.parse_plan_output(plan_text)
 
     return PlanOutputResponse(
-        add=add,
-        change=change,
-        destroy=destroy,
-        raw=plan_text,
+        add=int(parsed["add"]),
+        change=int(parsed["change"]),
+        destroy=int(parsed["destroy"]),
+        raw=str(parsed["raw"]),
     )

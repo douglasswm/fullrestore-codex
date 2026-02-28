@@ -110,7 +110,7 @@ S3_BUCKET_SBOMS=fullrestore-sboms
 S3_BUCKET_EXPORTS=fullrestore-exports
 
 # Security
-CREDENTIAL_ENCRYPTION_KEY=dev_key_32_chars_exactly_here!!
+CREDENTIAL_ENCRYPTION_KEY=dev_key_32_chars_exactly_here!!!
 JWT_SECRET_KEY=dev_jwt_secret_key_change_in_prod
 JWT_ALGORITHM=HS256
 JWT_ACCESS_TOKEN_EXPIRE_MINUTES=30
@@ -126,6 +126,11 @@ GITHUB_WEBHOOK_SECRET=dev_webhook_secret
 # Native GitOps handles PR-based plan/apply directly
 GITOPS_ENABLED=true
 GITOPS_DEFAULT_BRANCH=main
+
+# Codex App Server
+CODEX_APPSERVER_ENABLED=true
+# Leave empty to allow all authenticated users when enabled
+CODEX_APPSERVER_CANARY_USER_IDS=
 EOF
         echo -e "${YELLOW}WARNING: Update $backend_env with secure values before production use${NC}"
     fi
@@ -304,6 +309,16 @@ echo -e "\n${BLUE}[3/5] Starting Celery worker...${NC}"
 celery -A celery_config worker --loglevel=info -Q default,analysis,deployment,state_sync,cleanup > "$LOG_DIR/celery-worker.log" 2>&1 &
 CELERY_WORKER_PID=$!
 save_pid "celery-worker" $CELERY_WORKER_PID
+sleep 2
+if ! kill -0 "$CELERY_WORKER_PID" 2>/dev/null; then
+    echo -e "${RED}Celery worker failed to start.${NC}"
+    echo -e "${YELLOW}Check logs: tail -f $LOG_DIR/celery-worker.log${NC}"
+    if [ -f "$LOG_DIR/celery-worker.log" ]; then
+        echo -e "\n${RED}Last 20 lines of celery-worker.log:${NC}"
+        tail -20 "$LOG_DIR/celery-worker.log"
+    fi
+    exit 1
+fi
 echo -e "${GREEN}Celery worker started (PID: $CELERY_WORKER_PID)${NC}"
 
 # Start Celery Beat scheduler for periodic tasks

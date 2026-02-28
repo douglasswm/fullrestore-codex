@@ -241,8 +241,8 @@ For GitOps functionality with Atlantis:
 
 1. Go to [GitHub Apps Settings](https://github.com/settings/apps)
 2. Click "New GitHub App"
-3. Configure permissions: Repository contents (read), Pull requests (read/write), Webhooks
-4. Set Webhook URL: `http://your-domain/api/v1/webhooks/github`
+3. Configure permissions: Repository contents (read/write), Pull requests (read/write), Webhooks
+4. Set Webhook URL: `http://your-domain/api/webhooks/github`
 5. Generate and download the private key
 6. Copy App ID and private key content to `backend/.env`
 

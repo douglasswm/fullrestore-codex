@@ -8,7 +8,13 @@ import { create } from "zustand";
 
 import { PendingDecision } from "@/components/chat/DecisionGateCard";
 import { RenderedComponent } from "@/components/chat/generative";
-import { chatService, ChatMessage, ChatSession, MessageComponent } from "@/services/chat";
+import {
+  chatService,
+  ApprovalGateComponent,
+  ChatMessage,
+  ChatSession,
+  MessageComponent,
+} from "@/services/chat";
 import {
   createChatWebSocket,
   ChatWebSocket,
@@ -37,6 +43,102 @@ function processToolExecution(
     addStreamingToolExecution(tool);
   }
   addActionHistory(tool);
+}
+
+function hasOpenOrMergedPRComponent(message: ChatMessage): boolean {
+  if (!message.components || message.components.length === 0) {
+    return false;
+  }
+
+  return message.components.some(
+    (component) =>
+      component.type === "pr_created" &&
+      (component.status === "pending_review" || component.status === "merged")
+  );
+}
+
+function markLatestTerraformApprovalGateApproved(messages: ChatMessage[]): ChatMessage[] {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message.components || message.components.length === 0) {
+      continue;
+    }
+
+    let updated = false;
+    const updatedComponents = message.components.map<MessageComponent>((component) => {
+      if (updated || component.type !== "approval_gate") {
+        return component;
+      }
+
+      const gateType = component.gate_type || "terraform";
+      if (gateType !== "terraform" || component.status !== "pending") {
+        return component;
+      }
+
+      updated = true;
+      const nextComponent: ApprovalGateComponent = {
+        ...component,
+        status: "approved",
+        approved_at: component.approved_at || new Date().toISOString(),
+      };
+      return nextComponent;
+    });
+
+    if (!updated) {
+      continue;
+    }
+
+    const nextMessages = [...messages];
+    nextMessages[index] = {
+      ...message,
+      components: updatedComponents,
+    };
+    return nextMessages;
+  }
+
+  return messages;
+}
+
+function normalizeApprovalGates(messages: ChatMessage[]): ChatMessage[] {
+  const hasActivePR = messages.some(hasOpenOrMergedPRComponent);
+  if (!hasActivePR) {
+    return messages;
+  }
+
+  return markLatestTerraformApprovalGateApproved(messages);
+}
+
+function getSessionScopedResetState() {
+  return {
+    actionHistory: [] as ActionHistoryItem[],
+    deploymentPhase: null as DeploymentPhase | null,
+    deploymentResult: null as DeploymentResult | null,
+    agentStatus: "idle" as AgentStatus,
+    currentPlan: null as DeploymentPlan | null,
+    streamingContent: "",
+    isStreaming: false,
+    wsConnectionState: "disconnected" as const,
+    streamingToolExecutions: [] as ActionHistoryItem[],
+    currentPrUrl: null as string | null,
+    currentPrNumber: null as number | null,
+    prStatus: "none" as const,
+    deploymentOutputs: null as Record<string, string> | null,
+    deploymentNextSteps: [] as string[],
+    credentialRequest: null as CredentialRequest | null,
+    errorRecovery: null as ErrorRecovery | null,
+    pendingIntent: null as Record<string, unknown> | null,
+    intentAssumptions: [] as string[],
+    intentRisks: [] as string[],
+    intentEstimatedCost: null as number | null,
+    previewResources: [] as string[],
+    previewSummary: null as string | null,
+    currentTaskPlan: null as TaskPlan | null,
+    pendingQuestion: null as AgentQuestion | null,
+    isAnsweringQuestion: false,
+    pendingDecision: null as PendingDecision | null,
+    isResolvingDecision: false,
+    renderedComponents: [] as RenderedComponent[],
+  };
 }
 
 // SDK Agent mode types (kept for backward compatibility with session hydration)
@@ -339,6 +441,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ error: null });
 
     try {
+      const { currentWebSocket } = get();
+      currentWebSocket?.disconnect();
+
       const session = await chatService.createSession(repositoryId, title);
 
       set((state) => ({
@@ -346,6 +451,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         currentSession: session,
         messages: [],
         messageCount: 0,
+        currentWebSocket: null,
+        ...getSessionScopedResetState(),
       }));
 
       return session.id;
@@ -375,16 +482,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       isLoadingMessages: true,
       error: null,
       currentWebSocket: null,
-      streamingContent: "",
-      isStreaming: false,
-      wsConnectionState: "disconnected",
-      renderedComponents: [],
+      ...getSessionScopedResetState(),
     });
 
     try {
       // Fetch session details
       const session = await chatService.getSession(sessionId);
       const messages = await chatService.getMessages(sessionId);
+      const normalizedMessages = normalizeApprovalGates(messages);
 
       // Hydrate SDK Agent state from session (agentMode no longer used)
       const actionHistory = session.active_deployment?.action_history || [];
@@ -393,9 +498,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
       set({
         currentSession: session,
-        messages,
-        messageCount: messages.length,
+        messages: normalizedMessages,
+        messageCount: normalizedMessages.length,
         isLoadingMessages: false,
+        ...getSessionScopedResetState(),
         // Hydrate SDK agent state
         actionHistory,
         deploymentPhase,
@@ -426,6 +532,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           messages: [],
           messageCount: 0,
           currentWebSocket: null,
+          ...getSessionScopedResetState(),
         });
       }
 
@@ -468,8 +575,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       messages: [],
       messageCount: 0,
       currentWebSocket: null,
-      streamingContent: "",
-      isStreaming: false,
+      ...getSessionScopedResetState(),
     });
   },
 
@@ -565,13 +671,21 @@ export const useChatStore = create<ChatState>((set, get) => ({
       components: components && components.length > 0 ? components : undefined,
     };
 
-    set((state) => ({
-      messages: [...state.messages, assistantMessage],
-      messageCount: state.messageCount + 1,
-      isStreaming: false,
-      streamingContent: "",
-      streamingToolExecutions: [], // Clear after attaching to message
-    }));
+    set((state) => {
+      const nextMessagesRaw = [...state.messages, assistantMessage];
+      const containsPRCreated = hasOpenOrMergedPRComponent(assistantMessage);
+      const nextMessages = containsPRCreated
+        ? markLatestTerraformApprovalGateApproved(nextMessagesRaw)
+        : nextMessagesRaw;
+
+      return {
+        messages: nextMessages,
+        messageCount: state.messageCount + 1,
+        isStreaming: false,
+        streamingContent: "",
+        streamingToolExecutions: [], // Clear after attaching to message
+      };
+    });
 
     // Update session in list (it's been modified)
     const { currentSession, sessions } = get();
@@ -595,11 +709,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return;
     }
 
-    // Disconnect existing connection only if it exists and is connected
+    // Disconnect existing connection before replacing it
     if (currentWebSocket) {
-      if (currentWebSocket.isConnected()) {
-        currentWebSocket.disconnect();
-      }
+      currentWebSocket.disconnect();
       set({ currentWebSocket: null });
     }
 
@@ -607,6 +719,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
     const ws = createChatWebSocket(sessionId, token, {
       onMessage: (data: ChatWebSocketMessage) => {
+        const activeSessionId = get().currentSession?.id;
+        if (activeSessionId !== sessionId) {
+          return;
+        }
+
         const state = get();
 
         // Handle different message types with switch statement
@@ -837,16 +954,25 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       },
       onOpen: () => {
+        if (get().currentSession?.id !== sessionId) {
+          return;
+        }
         set({ wsConnectionState: "connected" });
         // eslint-disable-next-line no-console
         console.log("Connected to chat WebSocket");
       },
       onClose: () => {
+        if (get().currentSession?.id !== sessionId) {
+          return;
+        }
         set({ wsConnectionState: "disconnected" });
         // eslint-disable-next-line no-console
         console.log("Disconnected from chat WebSocket");
       },
       onError: (error) => {
+        if (get().currentSession?.id !== sessionId) {
+          return;
+        }
         set({ wsConnectionState: "reconnecting" });
         console.error("Chat WebSocket error:", error);
       },
@@ -861,8 +987,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const { currentWebSocket } = get();
     if (currentWebSocket) {
       currentWebSocket.disconnect();
-      set({ currentWebSocket: null });
     }
+    set({ currentWebSocket: null, wsConnectionState: "disconnected" });
   },
 
   // Clear error
@@ -922,8 +1048,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   approvePlanForDeployment: async () => {
     const { currentSession, currentPlan } = get();
 
-    if (!currentSession || !currentPlan) {
-      set({ error: "No plan to approve" });
+    if (!currentSession) {
+      set({ error: "No session selected" });
       return;
     }
 
@@ -933,18 +1059,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // Use the chatService to approve (will use saved credentials on backend)
       const result = await chatService.approveDeployment(currentSession.id);
 
-      set({
-        currentPlan: {
-          ...currentPlan,
-          status: "deploying",
-        },
-      });
+      if (currentPlan) {
+        set({
+          currentPlan: {
+            ...currentPlan,
+            status: "deploying",
+          },
+        });
+      }
 
       // eslint-disable-next-line no-console
       console.log("Deployment started:", result.deployment_id);
     } catch (error) {
+      const message = error instanceof Error ? error.message : "Failed to approve plan";
+      if (message.includes("already been approved and is being deployed")) {
+        set({
+          error: null,
+          agentStatus: "applying",
+        });
+        return;
+      }
       set({
-        error: error instanceof Error ? error.message : "Failed to approve plan",
+        error: message,
         agentStatus: "failed",
       });
     }
@@ -1053,12 +1189,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   handlePrCreated: (url: string, number: number) => {
-    set({
+    set((state) => ({
       currentPrUrl: url,
       currentPrNumber: number,
       prStatus: "open",
       agentStatus: "validating",
-    });
+      messages: markLatestTerraformApprovalGateApproved(state.messages),
+    }));
   },
 
   handlePrMerged: (deploymentUrl?: string) => {

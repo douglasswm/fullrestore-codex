@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from src.utils.terraform_normalizer import normalize_terraform_files
+
 
 class TerraformOutput(BaseModel):
     """Output from Terraform generation (AI agent).
@@ -82,7 +84,7 @@ class TerraformOutput(BaseModel):
         if self.terraform_tfvars:
             files["terraform.tfvars"] = self.terraform_tfvars
 
-        return files
+        return normalize_terraform_files(files)
 
     @property
     def total_monthly_cost(self) -> float:

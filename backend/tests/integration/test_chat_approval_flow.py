@@ -61,6 +61,7 @@ class TestTwoPhaseApprovalFlow:
             patch("src.api.chat._build_context_lake", new_callable=AsyncMock, return_value=mock_context),
         ):
             mock_ws.publish_task_step_update = AsyncMock()
+            mock_ws.publish_tool_execution = AsyncMock()
             await build_context_lake(mock_ctx, provider="digitalocean")
             assert mock_deps._context is mock_context
 
@@ -87,6 +88,7 @@ class TestTwoPhaseApprovalFlow:
             patch("src.api.chat._build_plan_components", return_value=[{"type": "plan_summary"}]),
         ):
             mock_ws.publish_task_step_update = AsyncMock()
+            mock_ws.publish_tool_execution = AsyncMock()
             mock_ws.publish_deployment_phase = AsyncMock()
 
             mock_svc.set_deployment_plan = AsyncMock()
@@ -122,6 +124,7 @@ class TestTwoPhaseApprovalFlow:
             patch("src.api.chat._build_terraform_components", return_value=[{"type": "file_changes"}]),
         ):
             mock_ws.publish_task_step_update = AsyncMock()
+            mock_ws.publish_tool_execution = AsyncMock()
             mock_ws.publish_deployment_phase = AsyncMock()
             mock_ws.publish_terraform_generated = AsyncMock()
             mock_svc.set_terraform_result = AsyncMock()
@@ -160,6 +163,7 @@ class TestTwoPhaseApprovalFlow:
             patch("src.api.chat._build_plan_components", return_value=[]),
         ):
             mock_ws.publish_task_step_update = AsyncMock()
+            mock_ws.publish_tool_execution = AsyncMock()
             mock_ws.publish_deployment_phase = AsyncMock()
 
             mock_svc.set_deployment_plan = AsyncMock()

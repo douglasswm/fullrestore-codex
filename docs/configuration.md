@@ -22,6 +22,18 @@ FullRestore uses environment variables for configuration, loaded via Pydantic Se
 | `API_PORT` | integer | `8000` | No | Port for the API server |
 | `FRONTEND_URL` | string | `http://localhost:3000` | No | Frontend URL for OAuth redirects and CORS |
 
+### Codex App Server
+
+| Variable | Type | Default | Required | Description |
+|----------|------|---------|----------|-------------|
+| `CODEX_APPSERVER_ENABLED` | boolean | `false` | No | Enables registration of `/api/codex/appserver/rpc` |
+| `CODEX_APPSERVER_CANARY_USER_IDS` | string | `""` | No | Comma-separated database user UUID allowlist; when non-empty, only listed users can access Codex App Server |
+
+**Rollout Guidance:**
+- Set `CODEX_APPSERVER_ENABLED=true` for dark launch.
+- Keep `CODEX_APPSERVER_CANARY_USER_IDS` populated during canary rollout.
+- Clear `CODEX_APPSERVER_CANARY_USER_IDS` after canary to allow all authenticated users.
+
 ### Database (PostgreSQL)
 
 | Variable | Type | Default | Required | Description |
@@ -137,8 +149,9 @@ GITHUB_APP_PRIVATE_KEY_BASE64=LS0tLS1CRUdJTi...
 
 **Required Permissions:**
 - Repository permissions:
-  - Contents: Read-only
+  - Contents: Read & Write
   - Metadata: Read-only
+  - Pull requests: Read & Write
 - Subscribe to events:
   - Push
 

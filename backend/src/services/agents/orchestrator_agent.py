@@ -105,6 +105,47 @@ Repository: {deps.repo_full_name}
 """
 
 
+def _resolve_terraform_generation_constraints(
+    session: ChatSession,
+    user_requirements: str,
+) -> tuple[str, list[str], list[str]]:
+    """Resolve effective terraform requirements and hard resource constraints.
+
+    This keeps Phase 2 generation aligned with the approved plan, especially
+    when the approval trigger message is synthetic (e.g., [PLAN_APPROVED]).
+    """
+    plan = session.current_intent if isinstance(session.current_intent, dict) else {}
+    plan_requirements = str(plan.get("user_requirements") or "").strip()
+    incoming_requirements = (user_requirements or "").strip()
+
+    if not incoming_requirements or incoming_requirements == "[PLAN_APPROVED]":
+        effective_requirements = plan_requirements or "Generate Terraform for the approved deployment plan."
+    elif plan_requirements and incoming_requirements != plan_requirements:
+        effective_requirements = f"{plan_requirements}\n\nAdditional guidance:\n{incoming_requirements}"
+    else:
+        effective_requirements = incoming_requirements or plan_requirements
+
+    resources_planned_raw = plan.get("resources_planned")
+    resources_planned = (
+        [str(resource) for resource in resources_planned_raw if isinstance(resource, str)]
+        if isinstance(resources_planned_raw, list)
+        else []
+    )
+    planned_types = {resource.split(".")[0] for resource in resources_planned if resource}
+
+    required_resource_types: list[str] = []
+    forbidden_resource_types: list[str] = []
+
+    if "digitalocean_app" in planned_types and "digitalocean_droplet" not in planned_types:
+        required_resource_types.append("digitalocean_app")
+        forbidden_resource_types.append("digitalocean_droplet")
+    elif "digitalocean_droplet" in planned_types and "digitalocean_app" not in planned_types:
+        required_resource_types.append("digitalocean_droplet")
+        forbidden_resource_types.append("digitalocean_app")
+
+    return effective_requirements, required_resource_types, forbidden_resource_types
+
+
 # ---------------------------------------------------------------------------
 # Agent & tools
 # ---------------------------------------------------------------------------
@@ -309,12 +350,21 @@ async def generate_terraform(
     await chat_websocket_manager.publish_deployment_phase(sid, "planning")
 
     try:
+        effective_requirements, required_resource_types, forbidden_resource_types = (
+            _resolve_terraform_generation_constraints(
+                session=deps.session,
+                user_requirements=user_requirements,
+            )
+        )
+
         # Reuse the shared _generate_terraform helper
         from src.api.chat import _generate_terraform as _do_generate_terraform
 
         terraform, terraform_files, result_metadata = await _do_generate_terraform(
             context=deps._context,
-            user_requirements=user_requirements,
+            user_requirements=effective_requirements,
+            required_resource_types=required_resource_types,
+            forbidden_resource_types=forbidden_resource_types,
         )
 
         # Store results in session

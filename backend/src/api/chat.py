@@ -8,6 +8,7 @@ All chat interactions are deployment-focused.
 import asyncio
 import json
 import logging
+import re
 import time
 from uuid import UUID
 
@@ -35,6 +36,11 @@ from src.models.deployment_plan import DeploymentPlan
 from src.models.terraform_output import TerraformGenerationResult, TerraformOutput
 from src.services.agents.orchestrator_agent import OrchestratorDeps, run_orchestrator
 from src.services.agents.terraform_agent import TerraformAgentDeps, run_terraform_agent  # used by _generate_terraform
+from src.services.chat_deployment_orchestration_service import (
+    PLAN_APPROVED_TURN_CONTENT,
+    ChatDeploymentOrchestrationError,
+    chat_deployment_orchestration_service,
+)
 from src.services.chat_service import MAX_MESSAGES_PER_SESSION, chat_service
 from src.services.chat_websocket import chat_websocket_manager
 from src.services.cognitive_service import cognitive_service
@@ -657,13 +663,33 @@ def _build_plan_components(plan: DeploymentPlan) -> list[dict]:
 async def _generate_terraform(
     context,
     user_requirements: str,
+    required_resource_types: list[str] | None = None,
+    forbidden_resource_types: list[str] | None = None,
 ) -> tuple[TerraformOutput, dict[str, str], dict]:
     """Run TerraformAgent and return (terraform, files, metadata)."""
+    required = sorted({resource for resource in (required_resource_types or []) if resource})
+    forbidden = sorted({resource for resource in (forbidden_resource_types or []) if resource})
+
+    requirement_lines = [user_requirements.strip() or "Generate Terraform for the approved deployment plan."]
+    hard_constraints: list[str] = [
+        "Output must be self-contained in Terraform files only (main.tf, variables.tf, outputs.tf, provider.tf).",
+        "Do not use templatefile() or file() to reference external files that are not generated.",
+    ]
+    if required:
+        hard_constraints.append(
+            "Must include at least one resource of type: " + ", ".join(f"`{resource}`" for resource in required) + "."
+        )
+    if forbidden:
+        hard_constraints.append("Must not include resources of type: " + ", ".join(f"`{resource}`" for resource in forbidden) + ".")
+    requirement_lines.append("Hard constraints:\n- " + "\n- ".join(hard_constraints))
+
+    composed_requirements = "\n\n".join(requirement_lines)
+
     deps = TerraformAgentDeps(
         context=context,
         model_choice="sonnet",
         scaling_tier="starter",
-        user_requirements=user_requirements,
+        user_requirements=composed_requirements,
         mode="PLAN",
     )
 
@@ -675,6 +701,33 @@ async def _generate_terraform(
 
     terraform = result.terraform
     terraform_files = terraform.to_file_dict()
+
+    # Validate generated Terraform against deployment target constraints.
+    resource_pattern = re.compile(r'^\s*resource\s+"([^"]+)"\s+"[^"]+"\s*\{', re.MULTILINE)
+    generated_resource_types: set[str] = set()
+    for content in terraform_files.values():
+        generated_resource_types.update(resource_pattern.findall(content))
+
+    validation_errors: list[str] = []
+    missing_required = [resource for resource in required if resource not in generated_resource_types]
+    if missing_required:
+        validation_errors.append("missing required resources: " + ", ".join(missing_required))
+
+    disallowed_present = [resource for resource in forbidden if resource in generated_resource_types]
+    if disallowed_present:
+        validation_errors.append("contains disallowed resources: " + ", ".join(disallowed_present))
+
+    templatefile_uses = [filename for filename, content in terraform_files.items() if "templatefile(" in content]
+    if templatefile_uses:
+        validation_errors.append(
+            "uses templatefile() in " + ", ".join(templatefile_uses) + " (external template files are not supported in chat-generated Terraform)"
+        )
+
+    if validation_errors:
+        raise RuntimeError(
+            "Terraform generation violated deployment constraints: " + "; ".join(validation_errors)
+        )
+
     result_metadata = {
         "success": result.success,
         "model_used": result.model_used,
@@ -928,43 +981,6 @@ class ApprovalRequest(PydanticBaseModel):
     credentials: dict[str, str] | None = None
 
 
-async def _resolve_provider_credentials(
-    session_id: UUID,
-    user_uuid: UUID,
-    provider: str,
-    request_credentials: dict[str, str] | None,
-) -> dict[str, str]:
-    """Resolve provider credentials from saved settings or request body.
-
-    Tries saved credentials first, falls back to request-provided credentials.
-    Publishes a WebSocket credential request and raises HTTP 400 if none found.
-    """
-    from src.models.provider import ProviderType
-    from src.services.provider_service import provider_service
-
-    provider_type = ProviderType(provider)
-
-    saved_creds = await provider_service.get_decrypted_credentials(user_uuid, provider_type)
-    if saved_creds:
-        logger.info(f"Using saved {provider} credentials for session {session_id}")
-        return saved_creds
-
-    if request_credentials:
-        logger.info(f"Using request credentials for session {session_id}")
-        return request_credentials
-
-    required_fields = ["do_token"] if provider == "digitalocean" else ["api_token"]
-    await chat_websocket_manager.publish_credential_request(
-        str(session_id),
-        provider,
-        required_fields,
-    )
-    raise HTTPException(
-        status_code=status.HTTP_400_BAD_REQUEST,
-        detail=f"No {provider} credentials available. Add credentials in Settings > Providers.",
-    )
-
-
 @router.post("/sessions/{session_id}/approve", response_model=ApprovalResponse)
 async def approve_proposal(
     session_id: UUID,
@@ -977,10 +993,6 @@ async def approve_proposal(
     No regeneration needed - directly creates PR with stored files.
     Multi-provider support: detects provider from terraform_result, looks up credentials.
     """
-    from src.services.deployment_service import deployment_service
-    from src.utils.credential_encryption import encrypt_credentials
-    from src.workers.chat_deployment_task import deploy_from_chat_task
-
     user_uuid = await current_user.get_db_user_id()
     if not user_uuid:
         raise HTTPException(
@@ -988,115 +1000,27 @@ async def approve_proposal(
             detail="User not found",
         )
 
-    # Verify session ownership and get session
-    session = await chat_service.get_session(session_id, user_uuid)
-    if not session:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Session not found",
+    try:
+        result = await chat_deployment_orchestration_service.create_deployment_pr_from_session(
+            session_id=session_id,
+            user_uuid=user_uuid,
+            request_credentials=request.credentials if request else None,
         )
-
-    # Guard: must be in terraform_generated phase (or legacy flow with no phase)
-    if session.chat_flow_phase == "plan_generated":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Approve the deployment plan first before creating a PR.",
-        )
-
-    # Guard against duplicate approvals (race condition)
-    if session.plan_approved:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="This plan has already been approved and is being deployed.",
-        )
-
-    # Context Lake v2: Check for pre-generated Terraform files
-    # Fall back to legacy current_intent for backward compatibility
-    has_terraform = session.terraform_files and session.terraform_result
-    has_legacy_intent = session.current_intent is not None
-
-    if not has_terraform and not has_legacy_intent:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No deployment plan available. Send a deployment request first.",
-        )
-
-    # Get repository info
-    if not session.repository_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No repository associated with this session.",
-        )
-
-    _access_token, repo_full_name, default_branch = await get_repository_access_token(user_uuid, session.repository_id)
-
-    # Determine provider from terraform_result or legacy intent
-    provider = "digitalocean"
-    if has_terraform and session.terraform_result:
-        provider = "digitalocean"
-    elif has_legacy_intent and session.current_intent:
-        provider = session.current_intent.get("provider", "digitalocean")
-
-    # Resolve and encrypt credentials
-    credentials = await _resolve_provider_credentials(
-        session_id, user_uuid, provider, request.credentials if request else None
-    )
-    encrypted_credentials = encrypt_credentials(credentials)
-
-    # Context Lake v2: Pass pre-generated Terraform files to skip regeneration
-    terraform_files_json = None
-    if has_terraform and session.terraform_files:
-        terraform_files_json = json.dumps(session.terraform_files)
-        logger.info(f"Using pre-generated Terraform files for session {session_id}")
-
-    # Create deployment record in DB so the webhook can find it after PR merge
-    deployment_record = await deployment_service.create_deployment(
-        user_id=user_uuid,
-        repository_id=session.repository_id,
-        provider=provider,
-        deployment_intent=session.current_intent or {},
-    )
-    deployment_id = str(deployment_record.id)
-
-    # Queue GitOps deployment task
-    task = deploy_from_chat_task.delay(
-        session_id=str(session_id),
-        user_id=str(user_uuid),
-        repository_url=repo_full_name,
-        branch=default_branch,
-        provider=provider,
-        provider_credentials=encrypted_credentials,
-        intent_json=json.dumps(session.current_intent) if session.current_intent else "{}",
-        target_repository=session.target_repository or repo_full_name,
-        terraform_files_json=terraform_files_json,
-        deployment_id=deployment_id,
-    )
-
-    logger.info(
-        f"GitOps deployment started from chat session {session_id}",
-        extra={
-            "task_id": task.id,
-            "user_id": str(user_uuid),
-            "has_terraform": has_terraform,
-        },
-    )
-
-    phase_message = (
-        "Creating pull request with infrastructure..."
-        if has_terraform
-        else "Generating infrastructure configuration..."
-    )
-    await chat_websocket_manager.publish_deployment_phase(
-        str(session_id),
-        "generating",
-        phase_message,
-    )
+    except ChatDeploymentOrchestrationError as exc:
+        status_code = {
+            "not_found": status.HTTP_404_NOT_FOUND,
+            "forbidden": status.HTTP_403_FORBIDDEN,
+            "bad_request": status.HTTP_400_BAD_REQUEST,
+            "conflict": status.HTTP_409_CONFLICT,
+            "service_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
+        }.get(exc.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        raise HTTPException(status_code=status_code, detail=exc.message) from exc
 
     return ApprovalResponse(
-        session_id=str(session_id),
-        deployment_id=deployment_id,
-        status="generating",
-        message="Deployment started. A pull request will be created for review.",
+        session_id=str(result.session_id),
+        deployment_id=str(result.deployment_id),
+        status=result.status,
+        message=result.message,
     )
 
 
@@ -1126,30 +1050,18 @@ async def approve_plan(
             detail="User not found",
         )
 
-    session = await chat_service.get_session(session_id, user_uuid)
-    if not session:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Session not found",
+    try:
+        session = await chat_deployment_orchestration_service.validate_plan_approval(
+            session_id=session_id,
+            user_uuid=user_uuid,
         )
-
-    if session.chat_flow_phase != "plan_generated":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No deployment plan to approve. Send a deployment request first.",
-        )
-
-    if not session.current_intent:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Plan data not found in session.",
-        )
-
-    if not session.repository_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No repository associated with this session.",
-        )
+    except ChatDeploymentOrchestrationError as exc:
+        status_code = {
+            "not_found": status.HTTP_404_NOT_FOUND,
+            "forbidden": status.HTTP_403_FORBIDDEN,
+            "bad_request": status.HTTP_400_BAD_REQUEST,
+        }.get(exc.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+        raise HTTPException(status_code=status_code, detail=exc.message) from exc
 
     # Trigger orchestrator with plan approval context
     task = asyncio.create_task(
@@ -1157,7 +1069,7 @@ async def approve_plan(
             session_id=session_id,
             user_uuid=user_uuid,
             repository_id=session.repository_id,
-            user_message_content="[PLAN_APPROVED] The user has approved the deployment plan. Generate Terraform configuration now.",
+            user_message_content=PLAN_APPROVED_TURN_CONTENT,
         )
     )
     _background_tasks.add(task)
@@ -1325,6 +1237,36 @@ async def answer_question(
             session_id=str(session_id),
             status="approved",
             message="Plan approved. Generating Terraform...",
+        )
+
+    # Route terraform approval decisions
+    if request.decision_type == "terraform_approval" and request.answer == "approve":
+        await chat_service.add_message(
+            session_id=session_id,
+            role=MessageRole.USER,
+            content="Approve Terraform and create deployment pull request.",
+        )
+
+        try:
+            result = await chat_deployment_orchestration_service.create_deployment_pr_from_session(
+                session_id=session_id,
+                user_uuid=user_uuid,
+                request_credentials=None,
+            )
+        except ChatDeploymentOrchestrationError as exc:
+            status_code = {
+                "not_found": status.HTTP_404_NOT_FOUND,
+                "forbidden": status.HTTP_403_FORBIDDEN,
+                "bad_request": status.HTTP_400_BAD_REQUEST,
+                "conflict": status.HTTP_409_CONFLICT,
+                "service_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
+            }.get(exc.code, status.HTTP_500_INTERNAL_SERVER_ERROR)
+            raise HTTPException(status_code=status_code, detail=exc.message) from exc
+
+        return AnswerQuestionResponse(
+            session_id=str(result.session_id),
+            status=result.status,
+            message=result.message,
         )
 
     # Default: treat as a regular answer (freeform or modify)

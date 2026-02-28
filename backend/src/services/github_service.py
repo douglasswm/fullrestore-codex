@@ -223,6 +223,32 @@ class GitHubService:
                 return installation
         return None
 
+    async def get_installation_for_repo(self, repo_full_name: str) -> dict[str, Any] | None:
+        """Get the GitHub App installation for a repository.
+
+        Args:
+            repo_full_name: Repository full name in owner/repo format
+
+        Returns:
+            Installation object or None if app is not installed for the repository
+        """
+        if "/" not in repo_full_name:
+            raise ValueError("repo_full_name must be in 'owner/repo' format")
+
+        app_jwt = self._generate_app_jwt()
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"{self.api_url}/repos/{repo_full_name}/installation",
+                headers={
+                    "Authorization": f"Bearer {app_jwt}",
+                    "Accept": "application/vnd.github+json",
+                },
+            )
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            return response.json()
+
     async def get_installation_access_token(self, installation_id: int) -> str:
         """Get an access token for a GitHub App installation.
 
@@ -1006,6 +1032,36 @@ class GitHubService:
                     "Accept": "application/vnd.github+json",
                 },
                 json={"body": body},
+            )
+            response.raise_for_status()
+            return response.json()
+
+    async def create_issue_comment_reaction(
+        self,
+        repo_full_name: str,
+        comment_id: int,
+        content: str,
+        access_token: str,
+    ) -> dict[str, Any]:
+        """Create a reaction on an issue/PR comment.
+
+        Args:
+            repo_full_name: Repository in format 'owner/repo'
+            comment_id: GitHub issue comment ID
+            content: Reaction content (+1, -1, laugh, confused, heart, hooray, rocket, eyes)
+            access_token: GitHub access token
+
+        Returns:
+            Created reaction data from GitHub API
+        """
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"{self.api_url}/repos/{repo_full_name}/issues/comments/{comment_id}/reactions",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/vnd.github+json",
+                },
+                json={"content": content},
             )
             response.raise_for_status()
             return response.json()

@@ -111,6 +111,54 @@ alembic downgrade -1
 alembic downgrade <revision_id>
 ```
 
+### Codex App Server Canary Rollout
+
+1. Apply latest migrations (includes `codex_turns` durable turn table):
+```bash
+cd backend
+source .venv/bin/activate
+alembic upgrade head
+```
+2. Enable endpoint with a canary allowlist:
+```bash
+CODEX_APPSERVER_ENABLED=true
+CODEX_APPSERVER_CANARY_USER_IDS=<uuid1>,<uuid2>
+```
+3. Restart API and worker:
+```bash
+docker compose restart api worker
+```
+4. Validate gating:
+- Disabled flag: `POST /api/codex/appserver/rpc` returns `404`.
+- Enabled + non-canary user: returns `403`.
+- Enabled + canary user: returns JSON-RPC response.
+5. Expand canary list gradually, then clear allowlist for full rollout.
+
+### Codex App Server Smoke Checks
+
+Use an authenticated bearer token for a canary user.
+
+```bash
+# 1) Method surface / capabilities
+curl -s -X POST http://localhost:8000/api/codex/appserver/rpc \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+
+# 2) Repository listing
+curl -s -X POST http://localhost:8000/api/codex/appserver/rpc \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"repository/list","params":{"page":1,"per_page":20}}'
+
+# 3) Turn lifecycle (plan)
+# thread/new -> turn/new -> turn/get polling -> item/list
+
+# 4) Deployment orchestration
+# plan/approve -> deployment/create_pr -> deployment/get polling
+# deployment/pr/get -> deployment/pr/approve
+```
+
 ---
 
 ## Monitoring & Alerts
@@ -131,6 +179,11 @@ alembic downgrade <revision_id>
 | Database connections | > 80% | > 95% |
 | Memory usage | > 80% | > 95% |
 | Deployment failure rate | > 5% | > 20% |
+
+Codex App Server-specific metrics:
+- `fullrestore_codex_appserver_rpc_total{method,status}`
+- `fullrestore_codex_appserver_rpc_duration_seconds{method}`
+- `fullrestore_codex_appserver_turn_total{status}`
 
 ### Log Locations
 

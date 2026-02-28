@@ -5,7 +5,7 @@ T143 [US4] - Tests for webhook verification and event processing.
 
 import hashlib
 import hmac
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
@@ -348,6 +348,8 @@ class TestHandlePullRequestEvent:
         with patch("src.services.deployment_service.deployment_service") as mock_service:
             mock_deployment = MagicMock()
             mock_deployment.id = "test-deployment-id"
+            mock_deployment.user_id = "user-123"
+            mock_deployment.provider = "digitalocean"
             mock_service.get_by_pr_number = AsyncMock(return_value=mock_deployment)
 
             with patch("src.workers.deployment_worker.plan_deployment_task") as mock_task:
@@ -360,6 +362,8 @@ class TestHandlePullRequestEvent:
                     pr_number=42,
                     repo_full_name="testuser/my-app",
                     installation_id=12345,
+                    user_id="user-123",
+                    provider="digitalocean",
                 )
 
     @pytest.mark.asyncio
@@ -381,13 +385,52 @@ class TestHandlePullRequestEvent:
         with patch("src.services.deployment_service.deployment_service") as mock_service:
             mock_deployment = MagicMock()
             mock_deployment.id = "test-deployment-id"
+            mock_deployment.user_id = "user-123"
+            mock_deployment.provider = "digitalocean"
             mock_service.get_by_pr_number = AsyncMock(return_value=mock_deployment)
 
             with patch("src.workers.deployment_worker.apply_deployment_task") as mock_task:
                 result = await handle_pull_request_event(payload)
 
                 assert result["status"] == "apply_queued"
-                mock_task.delay.assert_called_once()
+                mock_task.delay.assert_called_once_with(
+                    deployment_id="test-deployment-id",
+                    pr_number=42,
+                    repo_full_name="testuser/my-app",
+                    installation_id=12345,
+                    user_id="user-123",
+                    provider="digitalocean",
+                )
+
+    @pytest.mark.asyncio
+    async def test_pr_merged_skips_duplicate_apply_when_already_deploying(self) -> None:
+        """Merged PR should not queue apply again if deployment is already deploying/live."""
+        from src.api.webhooks import handle_pull_request_event
+        from src.models.deployment import DeploymentStatus
+
+        payload = {
+            "action": "closed",
+            "pull_request": {
+                "number": 42,
+                "merged": True,
+                "head": {"ref": "fullrestore/deploy-abc123-20260127"},
+            },
+            "repository": {"full_name": "testuser/my-app"},
+            "installation": {"id": 12345},
+        }
+
+        with patch("src.services.deployment_service.deployment_service") as mock_service:
+            mock_deployment = MagicMock()
+            mock_deployment.id = "test-deployment-id"
+            mock_deployment.status = DeploymentStatus.DEPLOYING
+            mock_service.get_by_pr_number = AsyncMock(return_value=mock_deployment)
+
+            with patch("src.workers.deployment_worker.apply_deployment_task") as mock_task:
+                result = await handle_pull_request_event(payload)
+
+                assert result["status"] == "ignored"
+                assert result["reason"] == "apply_already_started"
+                mock_task.delay.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_non_fullrestore_pr_ignored(self) -> None:
@@ -458,6 +501,8 @@ class TestHandleIssueCommentEvent:
         with patch("src.services.deployment_service.deployment_service") as mock_service:
             mock_deployment = MagicMock()
             mock_deployment.id = "test-deployment-id"
+            mock_deployment.user_id = "user-123"
+            mock_deployment.provider = "digitalocean"
             mock_service.get_by_pr_number = AsyncMock(return_value=mock_deployment)
 
             with patch("src.workers.deployment_worker.plan_deployment_task") as mock_task:
@@ -465,7 +510,14 @@ class TestHandleIssueCommentEvent:
 
                 assert result["status"] == "plan_queued"
                 assert result["triggered_by"] == "comment"
-                mock_task.delay.assert_called_once()
+                mock_task.delay.assert_called_once_with(
+                    deployment_id="test-deployment-id",
+                    pr_number=42,
+                    repo_full_name="testuser/my-app",
+                    installation_id=12345,
+                    user_id="user-123",
+                    provider="digitalocean",
+                )
 
     @pytest.mark.asyncio
     async def test_fullrestore_apply_command_triggers_apply(self) -> None:
@@ -486,6 +538,8 @@ class TestHandleIssueCommentEvent:
         with patch("src.services.deployment_service.deployment_service") as mock_service:
             mock_deployment = MagicMock()
             mock_deployment.id = "test-deployment-id"
+            mock_deployment.user_id = "user-123"
+            mock_deployment.provider = "digitalocean"
             mock_service.get_by_pr_number = AsyncMock(return_value=mock_deployment)
 
             with patch("src.workers.deployment_worker.apply_deployment_task") as mock_task:
@@ -493,7 +547,137 @@ class TestHandleIssueCommentEvent:
 
                 assert result["status"] == "apply_queued"
                 assert result["triggered_by"] == "comment"
-                mock_task.delay.assert_called_once()
+                mock_task.delay.assert_called_once_with(
+                    deployment_id="test-deployment-id",
+                    pr_number=42,
+                    repo_full_name="testuser/my-app",
+                    installation_id=12345,
+                    user_id="user-123",
+                    provider="digitalocean",
+                )
+
+    @pytest.mark.asyncio
+    async def test_fullrestore_apply_command_with_variants_triggers_apply(self) -> None:
+        """Slash-prefixed/appended text variants are accepted."""
+        from src.api.webhooks import handle_issue_comment_event
+
+        payload = {
+            "action": "created",
+            "comment": {"body": "/fullrestore apply please run now"},
+            "issue": {
+                "number": 42,
+                "pull_request": {},
+            },
+            "repository": {"full_name": "testuser/my-app"},
+            "installation": {"id": 12345},
+        }
+
+        with patch("src.services.deployment_service.deployment_service") as mock_service:
+            mock_deployment = MagicMock()
+            mock_deployment.id = "test-deployment-id"
+            mock_deployment.user_id = "user-123"
+            mock_deployment.provider = "digitalocean"
+            mock_service.get_by_pr_number = AsyncMock(return_value=mock_deployment)
+
+            with patch("src.workers.deployment_worker.apply_deployment_task") as mock_task:
+                result = await handle_issue_comment_event(payload)
+
+                assert result["status"] == "apply_queued"
+                mock_task.delay.assert_called_once_with(
+                    deployment_id="test-deployment-id",
+                    pr_number=42,
+                    repo_full_name="testuser/my-app",
+                    installation_id=12345,
+                    user_id="user-123",
+                    provider="digitalocean",
+                )
+
+    @pytest.mark.asyncio
+    async def test_comment_without_installation_uses_repo_lookup(self) -> None:
+        """Missing installation payload falls back to repo installation lookup."""
+        from src.api.webhooks import handle_issue_comment_event
+
+        payload = {
+            "action": "created",
+            "comment": {"body": "fullrestore apply"},
+            "issue": {
+                "number": 42,
+                "pull_request": {},
+            },
+            "repository": {"full_name": "testuser/my-app"},
+        }
+
+        with patch("src.services.deployment_service.deployment_service") as mock_service:
+            mock_deployment = MagicMock()
+            mock_deployment.id = "test-deployment-id"
+            mock_deployment.user_id = "user-123"
+            mock_deployment.provider = "digitalocean"
+            mock_service.get_by_pr_number = AsyncMock(return_value=mock_deployment)
+
+            with patch("src.services.github_service.github_service") as mock_github:
+                mock_github.get_installation_for_repo = AsyncMock(return_value={"id": 54321})
+
+                with patch("src.workers.deployment_worker.apply_deployment_task") as mock_task:
+                    result = await handle_issue_comment_event(payload)
+
+                    assert result["status"] == "apply_queued"
+                    mock_github.get_installation_for_repo.assert_awaited_once_with("testuser/my-app")
+                    mock_task.delay.assert_called_once_with(
+                        deployment_id="test-deployment-id",
+                        pr_number=42,
+                        repo_full_name="testuser/my-app",
+                        installation_id=54321,
+                        user_id="user-123",
+                        provider="digitalocean",
+                    )
+
+    @pytest.mark.asyncio
+    async def test_comment_command_adds_processing_and_success_reactions(self) -> None:
+        """Recognized commands add eyes + success reactions on the triggering comment."""
+        from src.api.webhooks import handle_issue_comment_event
+
+        payload = {
+            "action": "created",
+            "comment": {"id": 123456789, "body": "fullrestore apply"},
+            "issue": {
+                "number": 42,
+                "pull_request": {},
+            },
+            "repository": {"full_name": "testuser/my-app"},
+            "installation": {"id": 12345},
+        }
+
+        with patch("src.services.deployment_service.deployment_service") as mock_service:
+            mock_deployment = MagicMock()
+            mock_deployment.id = "test-deployment-id"
+            mock_deployment.user_id = "user-123"
+            mock_deployment.provider = "digitalocean"
+            mock_service.get_by_pr_number = AsyncMock(return_value=mock_deployment)
+
+            with patch("src.services.github_service.github_service") as mock_github:
+                mock_github.get_installation_access_token = AsyncMock(return_value="ghs_token")
+                mock_github.create_issue_comment_reaction = AsyncMock(return_value={"id": 1})
+
+                with patch("src.workers.deployment_worker.apply_deployment_task") as mock_task:
+                    result = await handle_issue_comment_event(payload)
+
+                    assert result["status"] == "apply_queued"
+                    mock_task.delay.assert_called_once()
+                    mock_github.get_installation_access_token.assert_awaited_once_with(12345)
+                    assert mock_github.create_issue_comment_reaction.await_args_list == [
+                        call(
+                            repo_full_name="testuser/my-app",
+                            comment_id=123456789,
+                            content="eyes",
+                            access_token="ghs_token",
+                        ),
+                        call(
+                            repo_full_name="testuser/my-app",
+                            comment_id=123456789,
+                            content="rocket",
+                            access_token="ghs_token",
+                        ),
+                    ]
 
     @pytest.mark.asyncio
     async def test_non_fullrestore_comment_ignored(self) -> None:
@@ -515,6 +699,42 @@ class TestHandleIssueCommentEvent:
 
         assert result["status"] == "ignored"
         assert result["reason"] == "not_fullrestore_command"
+
+    @pytest.mark.asyncio
+    async def test_fullrestore_comment_without_linked_deployment_posts_feedback(self) -> None:
+        """When no deployment matches the PR, add visible feedback reaction/comment."""
+        from src.api.webhooks import handle_issue_comment_event
+
+        payload = {
+            "action": "created",
+            "comment": {"id": 111222333, "body": "fullrestore apply"},
+            "issue": {
+                "number": 42,
+                "pull_request": {},
+            },
+            "repository": {"full_name": "testuser/my-app"},
+            "installation": {"id": 12345},
+        }
+
+        with patch("src.services.deployment_service.deployment_service") as mock_service:
+            mock_service.get_by_pr_number = AsyncMock(return_value=None)
+
+            with patch("src.services.github_service.github_service") as mock_github:
+                mock_github.get_installation_access_token = AsyncMock(return_value="ghs_token")
+                mock_github.create_issue_comment_reaction = AsyncMock(return_value={"id": 1})
+                mock_github.create_issue_comment = AsyncMock(return_value={"id": 2})
+
+                result = await handle_issue_comment_event(payload)
+
+                assert result["status"] == "ignored"
+                assert result["reason"] == "deployment_not_found"
+                mock_github.create_issue_comment_reaction.assert_awaited_once_with(
+                    repo_full_name="testuser/my-app",
+                    comment_id=111222333,
+                    content="confused",
+                    access_token="ghs_token",
+                )
+                mock_github.create_issue_comment.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_fullrestore_destroy_command_triggers_destroy(self) -> None:
@@ -564,3 +784,114 @@ class TestHandleIssueCommentEvent:
 
         assert result["status"] == "ignored"
         assert result["reason"] == "not_a_pr"
+
+
+class TestHandlePullRequestReviewCommentEvent:
+    """Test command handling for PR review comments."""
+
+    @pytest.mark.asyncio
+    async def test_fullrestore_plan_review_comment_triggers_plan(self) -> None:
+        """`fullrestore plan` in review comments should queue plan task."""
+        from src.api.webhooks import handle_pull_request_review_comment_event
+
+        payload = {
+            "action": "created",
+            "comment": {"body": "fullrestore plan"},
+            "pull_request": {"number": 42, "url": "https://api.github.com/repos/testuser/my-app/pulls/42"},
+            "repository": {"full_name": "testuser/my-app"},
+            "installation": {"id": 12345},
+        }
+
+        with patch("src.services.deployment_service.deployment_service") as mock_service:
+            mock_deployment = MagicMock()
+            mock_deployment.id = "test-deployment-id"
+            mock_deployment.user_id = "user-123"
+            mock_deployment.provider = "digitalocean"
+            mock_service.get_by_pr_number = AsyncMock(return_value=mock_deployment)
+
+            with patch("src.workers.deployment_worker.plan_deployment_task") as mock_task:
+                result = await handle_pull_request_review_comment_event(payload)
+
+                assert result["status"] == "plan_queued"
+                assert result["triggered_by"] == "comment"
+                mock_task.delay.assert_called_once_with(
+                    deployment_id="test-deployment-id",
+                    pr_number=42,
+                    repo_full_name="testuser/my-app",
+                    installation_id=12345,
+                    user_id="user-123",
+                    provider="digitalocean",
+                )
+
+    @pytest.mark.asyncio
+    async def test_non_command_review_comment_ignored(self) -> None:
+        """Non-command review comments should be ignored."""
+        from src.api.webhooks import handle_pull_request_review_comment_event
+
+        payload = {
+            "action": "created",
+            "comment": {"body": "Looks good to me"},
+            "pull_request": {"number": 42, "url": "https://api.github.com/repos/testuser/my-app/pulls/42"},
+            "repository": {"full_name": "testuser/my-app"},
+            "installation": {"id": 12345},
+        }
+
+        result = await handle_pull_request_review_comment_event(payload)
+
+        assert result["status"] == "ignored"
+        assert result["reason"] == "not_fullrestore_command"
+
+
+class TestHandlePullRequestReviewEvent:
+    """Test command handling for PR review body comments."""
+
+    @pytest.mark.asyncio
+    async def test_fullrestore_apply_review_body_triggers_apply(self) -> None:
+        """`fullrestore apply` in review body should queue apply task."""
+        from src.api.webhooks import handle_pull_request_review_event
+
+        payload = {
+            "action": "submitted",
+            "review": {"body": "fullrestore apply"},
+            "pull_request": {"number": 42, "url": "https://api.github.com/repos/testuser/my-app/pulls/42"},
+            "repository": {"full_name": "testuser/my-app"},
+            "installation": {"id": 12345},
+        }
+
+        with patch("src.services.deployment_service.deployment_service") as mock_service:
+            mock_deployment = MagicMock()
+            mock_deployment.id = "test-deployment-id"
+            mock_deployment.user_id = "user-123"
+            mock_deployment.provider = "digitalocean"
+            mock_service.get_by_pr_number = AsyncMock(return_value=mock_deployment)
+
+            with patch("src.workers.deployment_worker.apply_deployment_task") as mock_task:
+                result = await handle_pull_request_review_event(payload)
+
+                assert result["status"] == "apply_queued"
+                mock_task.delay.assert_called_once_with(
+                    deployment_id="test-deployment-id",
+                    pr_number=42,
+                    repo_full_name="testuser/my-app",
+                    installation_id=12345,
+                    user_id="user-123",
+                    provider="digitalocean",
+                )
+
+    @pytest.mark.asyncio
+    async def test_non_submitted_review_ignored(self) -> None:
+        """Non-submitted review actions should be ignored."""
+        from src.api.webhooks import handle_pull_request_review_event
+
+        payload = {
+            "action": "dismissed",
+            "review": {"body": "fullrestore plan"},
+            "pull_request": {"number": 42, "url": "https://api.github.com/repos/testuser/my-app/pulls/42"},
+            "repository": {"full_name": "testuser/my-app"},
+            "installation": {"id": 12345},
+        }
+
+        result = await handle_pull_request_review_event(payload)
+
+        assert result["status"] == "ignored"
+        assert result["reason"] == "not_review_submitted"

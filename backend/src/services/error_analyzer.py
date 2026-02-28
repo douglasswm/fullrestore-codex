@@ -32,13 +32,25 @@ ERROR_PATTERNS = {
     ),
     "403": ErrorRecovery(
         error_type="authorization",
-        message="Your API token doesn't have permission for this operation.",
+        message="Insufficient permissions for this operation.",
         suggestions=[
-            "Check that your token has write access",
+            "Check that your credentials have write access",
             "Verify the token scope includes the required resources",
         ],
         actions=[
             {"label": "Update Credentials", "action": "open_settings"},
+        ],
+    ),
+    "github_403": ErrorRecovery(
+        error_type="authorization",
+        message="GitHub denied repository write access for this deployment.",
+        suggestions=[
+            "Ensure the GitHub App has 'Contents: Read and write' permission",
+            "Ensure the GitHub App has 'Pull requests: Read and write' permission",
+            "Reinstall or refresh the GitHub App on the target repository",
+        ],
+        actions=[
+            {"label": "Retry", "action": "retry_deployment"},
         ],
     ),
     "quota": ErrorRecovery(
@@ -117,6 +129,9 @@ def analyze_error(error_message: str) -> ErrorRecovery | None:
         return ERROR_PATTERNS["401"]
 
     # Check for authorization errors
+    if ("github" in error_lower or "/repos/" in error_lower) and ("403" in error_message or "forbidden" in error_lower):
+        return ERROR_PATTERNS["github_403"]
+
     if "403" in error_message or "forbidden" in error_lower:
         return ERROR_PATTERNS["403"]
 

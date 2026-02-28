@@ -1,183 +1,145 @@
-# Codex App Server Augmentation Plan
+# Codex App Server Implementation
 
 Last updated: 2026-02-28
 
 ## Objective
 
-Augment FullRestore with a Codex App Server-compatible surface while reusing
-the existing chat/orchestrator architecture:
+Integrate Codex App Server deployment orchestration into the existing authenticated FullRestore workflow without breaking existing `/api/chat` and `/api/deployments` behavior.
 
-- `chat_sessions` as threads
-- message persistence as items
-- orchestrator background execution as turns
-- existing MCP tools as passthrough capabilities
+The Codex path reuses existing GitOps behavior:
 
-## Current Architecture Mapping
+1. proposal generation
+2. Terraform generation
+3. PR creation
+4. deployment after PR merge/approval
 
-### Existing Building Blocks
+## Rollout Controls
 
-- Thread-like persistence already exists in `chat_sessions`
-- Item-like persistence already exists in `chat_messages`
-- Turn execution path already exists via background `_generate_response(...)`
-- Real-time event stream already exists through `ChatWebSocketManager`
+Environment variables:
 
-### Added in Phase 1 (Scaffold)
+- `CODEX_APPSERVER_ENABLED` (default `false`)
+- `CODEX_APPSERVER_CANARY_USER_IDS` (default empty CSV)
 
-- New adapter service:
-  - `backend/src/codex_appserver/service.py`
-- New authenticated JSON-RPC endpoint:
-  - `POST /api/codex/appserver/rpc`
-  - Router: `backend/src/api/codex_appserver.py`
-- Router registration in FastAPI app:
-  - `backend/src/api/__init__.py`
-- New local stdio entrypoint:
-  - `backend/codex_appserver.py`
+Behavior:
 
-## Phase 1 RPC Surface (Implemented)
+- Router `/api/codex/appserver/rpc` is registered only when `CODEX_APPSERVER_ENABLED=true`.
+- If `CODEX_APPSERVER_CANARY_USER_IDS` is set, only listed authenticated database user UUIDs can access the endpoint.
+
+## JSON-RPC Method Surface
+
+Implemented methods:
 
 - `initialize`
+- `repository/list`
 - `thread/new`
 - `thread/get`
 - `thread/list`
 - `turn/new`
 - `turn/get`
 - `turn/cancel`
+- `plan/approve`
+- `deployment/create_pr`
+- `deployment/get`
+- `deployment/logs`
+- `deployment/pr/get`
+- `deployment/pr/approve`
 - `item/list`
 - `mcp/list_tools`
 - `mcp/call_tool`
 
-## Method Semantics (Phase 1)
+## Execution Model
 
-### `thread/new`
+### Durable turns
 
-Creates a chat session for the authenticated user.
+`turn/new` and `plan/approve` now use durable turn records and Celery-backed execution:
 
-Required params:
-- `repository_id` (UUID)
+- `codex_turns` table persists turn state across process restarts.
+- `turn/new` writes user message + durable turn row, then queues worker task.
+- `plan/approve` validates plan phase and queues a special Terraform-generation turn.
+- `turn/get` reads durable state.
+- `turn/cancel` revokes Celery task (`revoke(..., terminate=True)`) and marks turn cancelled.
 
-Optional params:
-- `title`
+### Shared deployment orchestration
 
-### `turn/new`
+Chat REST and Codex RPC share orchestration logic in:
 
-Adds a user message and schedules orchestrator execution in background.
-Turn status is tracked in-memory (`running/completed/failed/cancelled`).
+- `src/services/chat_deployment_orchestration_service.py`
 
-Required params:
-- `thread_id` (UUID)
-- `content` (string)
+Shared responsibilities:
 
-### `item/list`
+- plan-approval precondition validation
+- provider credential resolution
+- deployment record creation
+- queueing `deploy_from_chat_task`
+- WebSocket phase notifications
 
-Returns chat messages for a thread as appserver items.
+### Idempotency / race protection
 
-Required params:
-- `thread_id` (UUID)
+Atomic claim added in `chat_service`:
 
-Optional params:
-- `limit` (default: 100, max: 200)
-- `offset` (default: 0)
+- `mark_plan_approved_if_unset(session_id, user_id)`
 
-### `mcp/*`
+Flow:
 
-Passthrough to existing MCP tool registry/handlers in `src/mcp/tools.py`.
+- claim `plan_approved=true` before queueing deployment
+- on enqueue failure, clear approval and mark deployment failed when applicable
 
-## Phase 1 Limitations
+This closes duplicate PR creation on retries/races for both chat and Codex flows.
 
-- Turn records are in-memory only:
-  - not shared across processes
-  - not durable across restarts
-- No dedicated `turn_events` or `items` table for full lifecycle replay
-- No websocket/SSE appserver event subscription endpoint yet
-- Tool approval resume path in chat remains incomplete (`TODO` in `chat.py`)
+### PR review / merge reuse
 
-## Phase 2 (Production Core)
+PR review/approval is centralized in:
 
-### 1) Persist Turns and Events
+- `src/services/deployment_pr_service.py`
 
-Add tables:
-- `codex_turns`
-- `codex_turn_events`
+Used by both:
 
-Migration file (new):
-- `backend/alembic/versions/<timestamp>_add_codex_turn_tables.py`
+- REST endpoints (`/api/deployments/{id}/pr*`)
+- Codex RPC methods (`deployment/pr/get`, `deployment/pr/approve`)
 
-Service changes:
-- Replace in-memory turn map with DB-backed state
-- Keep in-memory task handle map only for cancellation
+## Data Model
 
-### 2) Durable Item Projection
+Migration:
 
-Add mapping table (optional but recommended):
-- `codex_items` (`item_id` -> source message/tool event)
+- `backend/alembic/versions/20260228_000001_add_codex_turns_table.py`
 
-Benefits:
-- stable IDs across replay
-- ordering guarantees
-- easy event pagination
+Table:
 
-### 3) Approval Workflow Completion
+- `codex_turns` (`id`, `thread_id`, `user_id`, `status`, `celery_task_id`, `user_message_id`, `assistant_message_id`, `error`, `started_at`, `completed_at`)
 
-Complete pending path:
-- `backend/src/api/chat.py` (`approve_tool` currently TODO)
+## Observability
 
-Required:
-- persist pending approvals with correlation to turn/tool call
-- resume exact paused execution (not a synthetic “Yes, proceed” user message)
+Metrics:
 
-### 4) Event Subscription API
+- `fullrestore_codex_appserver_rpc_total{method,status}`
+- `fullrestore_codex_appserver_rpc_duration_seconds{method}`
+- `fullrestore_codex_appserver_turn_total{status}`
 
-Add endpoint:
-- `GET /api/codex/appserver/events` (SSE) or websocket variant
+Structured logging fields added along Codex service/worker paths:
 
-Project existing events from `ChatWebSocketManager` into:
-- `item.started`
-- `item.delta`
-- `item.completed`
-- `turn.completed`
-- `turn.failed`
+- `method`
+- `thread_id`
+- `turn_id`
+- `deployment_id`
+- `status`
 
-## Phase 3 (Protocol Completeness)
+## Compatibility Guarantees
 
-- Add method families required by broader Codex integrations:
-  - thread/item retrieval by ID
-  - event replay from cursor
-  - richer MCP session scoping
-- Add contract tests for:
-  - method responses
-  - event ordering
-  - cancellation semantics
-  - approval handshake semantics
+This integration is strict-additive:
 
-## Security and Auth Model
+- existing `/api/chat` and `/api/deployments` paths remain available
+- existing response contracts remain intact
+- Codex app server methods are additive and feature-gated
+- rollout is dark-launch + canary-first by default
 
-### HTTP mode (implemented)
+## Minimal Smoke Checks
 
-- Uses existing JWT auth middleware
-- User context comes from `CurrentUser.get_db_user_id()`
-- Thread access checks reuse `chat_service.get_session(..., user_id)`
-
-### stdio mode (local only)
-
-- Entry point: `python -m codex_appserver`
-- Expects `params.user_id` (UUID) for user-scoped methods
-- Should not be used as an exposed multi-tenant transport
-
-## Quick Test Commands
-
-Run from `backend/`:
-
-```bash
-python -m compileall src/codex_appserver src/api/codex_appserver.py codex_appserver.py
-ruff check src/codex_appserver src/api/codex_appserver.py
-```
-
-Example authenticated RPC call:
-
-```bash
-curl -X POST "http://localhost:8000/api/codex/appserver/rpc" \
-  -H "Authorization: Bearer <access-token>" \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-```
-
+1. Endpoint gating:
+   - `CODEX_APPSERVER_ENABLED=false` => RPC endpoint not exposed.
+   - Canary allowlist set + non-listed user => `403`.
+2. Turn lifecycle:
+   - `turn/new` => `running` then `completed/failed` via `turn/get`.
+3. Deployment flow:
+   - `plan/approve` -> `deployment/create_pr` -> `deployment/pr/get` -> `deployment/pr/approve` -> `deployment/get` polling.
+4. Non-regression:
+   - existing chat approval + deployment PR REST endpoints still work.

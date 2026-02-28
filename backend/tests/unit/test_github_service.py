@@ -250,6 +250,65 @@ class TestTokenCaching:
         assert expires_at > time.time() + 2900
 
 
+class TestInstallationLookupByRepository:
+    """Test repository installation lookup for GitHub App flow."""
+
+    @pytest.fixture
+    def service(self):
+        """Fresh service instance."""
+        with patch("src.services.github_service.get_settings") as mock_settings:
+            settings = MagicMock()
+            settings.github_client_id = "test_client_id"
+            settings.github_client_secret = "test_client_secret"
+            settings.github_webhook_secret = "test_secret"
+            settings.github_app_id = "12345"
+            settings.github_app_private_key = "test_key"
+            mock_settings.return_value = settings
+            yield GitHubService()
+
+    @pytest.mark.asyncio
+    async def test_get_installation_for_repo_success(self, service):
+        """Should return installation payload for installed repository."""
+        with (
+            patch.object(service, "_generate_app_jwt", return_value="app_jwt"),
+            patch("httpx.AsyncClient") as mock_client,
+        ):
+            mock_response = MagicMock()
+            mock_response.status_code = 200
+            mock_response.json.return_value = {"id": 98765, "account": {"login": "owner"}}
+            mock_response.raise_for_status = MagicMock()
+
+            mock_instance = AsyncMock()
+            mock_instance.get = AsyncMock(return_value=mock_response)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+
+            installation = await service.get_installation_for_repo("owner/repo")
+
+        assert installation is not None
+        assert installation["id"] == 98765
+        call_args = mock_instance.get.call_args
+        assert "/repos/owner/repo/installation" in call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_get_installation_for_repo_returns_none_when_not_installed(self, service):
+        """Should return None when repository has no app installation."""
+        with (
+            patch.object(service, "_generate_app_jwt", return_value="app_jwt"),
+            patch("httpx.AsyncClient") as mock_client,
+        ):
+            mock_response = MagicMock()
+            mock_response.status_code = 404
+            mock_response.raise_for_status = MagicMock()
+
+            mock_instance = AsyncMock()
+            mock_instance.get = AsyncMock(return_value=mock_response)
+            mock_client.return_value.__aenter__.return_value = mock_instance
+
+            installation = await service.get_installation_for_repo("owner/repo")
+
+        assert installation is None
+
+
 class TestWebhookSignature:
     """Test webhook signature verification."""
 

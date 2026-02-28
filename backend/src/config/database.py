@@ -7,10 +7,12 @@ session variable. All connections MUST set this variable before executing querie
 against RLS-protected tables to ensure proper data isolation.
 """
 
+import asyncio
 import json
 import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from threading import Lock
 from uuid import UUID
 
 import asyncpg
@@ -19,7 +21,11 @@ from src.config.settings import get_settings
 
 logger = logging.getLogger(__name__)
 
-_pool: asyncpg.Pool | None = None
+# asyncpg pools are bound to the event loop they were created on.
+# Celery workers may create multiple loops in the same process, so cache one
+# pool per loop to avoid cross-loop Future errors.
+_pool_by_loop_id: dict[int, asyncpg.Pool] = {}
+_pool_lock = Lock()
 
 
 async def _init_connection(conn: asyncpg.Connection) -> None:
@@ -40,31 +46,56 @@ async def _init_connection(conn: asyncpg.Connection) -> None:
 
 async def get_async_pool() -> asyncpg.Pool:
     """Get the async database connection pool."""
-    global _pool
-    if _pool is None:
-        settings = get_settings()
-        # Parse the database URL to extract connection params
-        # Format: postgresql+asyncpg://user:pass@host:port/dbname
-        db_url = str(settings.database_url)
-        # Remove the +asyncpg part for asyncpg
-        if "+asyncpg" in db_url:
-            db_url = db_url.replace("+asyncpg", "")
+    loop_id = id(asyncio.get_running_loop())
 
-        _pool = await asyncpg.create_pool(
-            db_url,
-            min_size=2,
-            max_size=10,
-            init=_init_connection,
-        )
-    return _pool
+    with _pool_lock:
+        existing_pool = _pool_by_loop_id.get(loop_id)
+    if existing_pool is not None:
+        return existing_pool
+
+    settings = get_settings()
+    # Parse the database URL to extract connection params
+    # Format: postgresql+asyncpg://user:pass@host:port/dbname
+    db_url = str(settings.database_url)
+    # Remove the +asyncpg part for asyncpg
+    if "+asyncpg" in db_url:
+        db_url = db_url.replace("+asyncpg", "")
+
+    created_pool = await asyncpg.create_pool(
+        db_url,
+        min_size=2,
+        max_size=10,
+        init=_init_connection,
+    )
+
+    with _pool_lock:
+        # Another coroutine may have created the pool while we awaited.
+        pool = _pool_by_loop_id.get(loop_id)
+        if pool is None:
+            _pool_by_loop_id[loop_id] = created_pool
+            return created_pool
+
+    # Close duplicate outside lock.
+    await created_pool.close()
+    return pool
 
 
 async def close_pool() -> None:
     """Close the database connection pool."""
-    global _pool
-    if _pool is not None:
-        await _pool.close()
-        _pool = None
+    loop_id = id(asyncio.get_running_loop())
+    with _pool_lock:
+        pool = _pool_by_loop_id.pop(loop_id, None)
+    if pool is not None:
+        await pool.close()
+
+
+async def close_all_pools() -> None:
+    """Close all cached pools across loops (useful in tests/shutdown)."""
+    with _pool_lock:
+        pools = list(_pool_by_loop_id.values())
+        _pool_by_loop_id.clear()
+    for pool in pools:
+        await pool.close()
 
 
 @asynccontextmanager

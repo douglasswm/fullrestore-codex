@@ -181,6 +181,16 @@ class Settings(BaseSettings):
         description="Timeout for SDK subprocess execution in seconds",
     )
 
+    # Codex App Server rollout controls
+    codex_appserver_enabled: bool = Field(
+        default=False,
+        description="Enable Codex App Server JSON-RPC endpoint",
+    )
+    codex_appserver_canary_user_ids: str = Field(
+        default="",
+        description="Comma-separated UUID allowlist for Codex App Server canary rollout",
+    )
+
     # Provider Credential Encryption
     credential_encryption_key: str = Field(
         default="dev-encryption-key-32-bytes-!!!",
@@ -283,6 +293,12 @@ class Settings(BaseSettings):
     def is_development(self) -> bool:
         """Check if running in development environment."""
         return self.environment == "development"
+
+    @property
+    def codex_appserver_canary_set(self) -> set[str]:
+        """Parse CODEX_APPSERVER_CANARY_USER_IDS into a normalized UUID string set."""
+        raw_values = [value.strip() for value in self.codex_appserver_canary_user_ids.split(",")]
+        return {value for value in raw_values if value}
 
 
 @lru_cache

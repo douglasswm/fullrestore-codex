@@ -98,6 +98,8 @@ Check the following events:
 - [x] **Push** - Triggers auto-redeployment on code push
 - [x] **Pull request** - Run terraform plan on PR creation/update
 - [x] **Issue comment** - Handle `fullrestore plan/apply/destroy` commands
+- [x] **Pull request review comment** - Also handle `fullrestore plan/apply/destroy` in inline review threads
+- [x] **Pull request review** - Handle `fullrestore plan/apply/destroy` in review summaries
 - [x] **Installation** - Track app installation status
 
 ### Step 5: Installation Settings

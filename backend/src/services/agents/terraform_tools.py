@@ -208,8 +208,19 @@ def _estimate_digitalocean_cost(
 
     elif resource_type == "digitalocean_app":
         # App Platform pricing
-        instance_count = config.get("spec", {}).get("service", [{}])[0].get("instance_count", 1)
-        instance_size = config.get("spec", {}).get("service", [{}])[0].get("instance_size_slug", "basic-xxs")
+        service_config = _extract_digitalocean_app_service_config(config)
+
+        instance_count_raw = service_config.get("instance_count", 1)
+        if isinstance(instance_count_raw, int):
+            instance_count = max(instance_count_raw, 1)
+        elif isinstance(instance_count_raw, str) and instance_count_raw.isdigit():
+            instance_count = max(int(instance_count_raw), 1)
+        else:
+            instance_count = 1
+
+        instance_size_raw = service_config.get("instance_size_slug")
+        instance_size = instance_size_raw if isinstance(instance_size_raw, str) and instance_size_raw else "basic-xxs"
+
         instance_costs = {
             "basic-xxs": 5.0,
             "basic-xs": 10.0,
@@ -238,6 +249,25 @@ def _estimate_digitalocean_cost(
         costs["monthly_cost_usd"] = 12.0
 
     return costs
+
+
+def _extract_digitalocean_app_service_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Normalize `digitalocean_app.spec.service` to a single service dict.
+
+    The service block may be represented as either:
+    - a dict: {"service": {...}}
+    - a list: {"service": [{...}]}
+    """
+    spec = config.get("spec", {})
+    if not isinstance(spec, dict):
+        return {}
+
+    service = spec.get("service")
+    if isinstance(service, dict):
+        return service
+    if isinstance(service, list) and service and isinstance(service[0], dict):
+        return service[0]
+    return {}
 
 
 def _estimate_aws_cost(

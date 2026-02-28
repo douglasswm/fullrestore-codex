@@ -97,6 +97,67 @@ class DockerRuntime:
     def __init__(self, config: SandboxConfig | None = None) -> None:
         self.config = config or SandboxConfig()
         self.docker_socket = "/var/run/docker.sock"
+        self._storage_opt_supported: bool | None = None
+
+    async def _supports_storage_opt_size(self) -> bool:
+        """Check whether Docker host supports `--storage-opt size=...`.
+
+        The size option requires overlay2 backed by xfs with project quotas.
+        On macOS Docker Desktop and many Linux hosts this is unsupported.
+        """
+        if not self.config.storage_limit:
+            return False
+
+        if self._storage_opt_supported is not None:
+            return self._storage_opt_supported
+
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "docker",
+                "info",
+                "--format",
+                "{{json .}}",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await process.communicate()
+            if process.returncode != 0:
+                logger.info(
+                    "Docker info unavailable; disabling storage-opt size",
+                    extra={"stderr": stderr.decode("utf-8", errors="replace").strip()[:200]},
+                )
+                self._storage_opt_supported = False
+                return False
+
+            info = json.loads(stdout.decode("utf-8", errors="replace") or "{}")
+            driver = str(info.get("Driver", "")).lower()
+            backing_filesystem = str(info.get("BackingFilesystem", "")).lower()
+            if not backing_filesystem:
+                for row in info.get("DriverStatus") or []:
+                    if (
+                        isinstance(row, list | tuple)
+                        and len(row) >= 2
+                        and str(row[0]).strip().lower() == "backing filesystem"
+                    ):
+                        backing_filesystem = str(row[1]).strip().lower()
+                        break
+
+            supports = driver == "overlay2" and backing_filesystem == "xfs"
+            if not supports:
+                logger.info(
+                    "Disabling storage-opt size on unsupported Docker host",
+                    extra={
+                        "driver": driver or "unknown",
+                        "backing_filesystem": backing_filesystem or "unknown",
+                    },
+                )
+
+            self._storage_opt_supported = supports
+            return supports
+        except Exception as e:
+            logger.warning(f"Failed to detect Docker storage-opt support; disabling size limit: {e}")
+            self._storage_opt_supported = False
+            return False
 
     async def execute(
         self,
@@ -381,9 +442,8 @@ class DockerRuntime:
             "--tmpfs=/tmp:rw,noexec,nosuid,size=100m",  # Writable /tmp with restrictions
         ]
 
-        # Add storage limit if configured (requires overlay2 driver with xfs and quota)
-        # This prevents disk exhaustion attacks but may not work on all hosts
-        if self.config.storage_limit:
+        # Add storage limit only on hosts that support `--storage-opt size=...`
+        if self.config.storage_limit and await self._supports_storage_opt_size():
             docker_cmd.extend(["--storage-opt", f"size={self.config.storage_limit}"])
 
         # Add environment variables

@@ -788,6 +788,39 @@ class ChatService:
             )
             return self._row_to_session(row) if row else None
 
+    async def mark_plan_approved_if_unset(
+        self,
+        session_id: UUID,
+        user_id: UUID,
+    ) -> ChatSession | None:
+        """Atomically mark the current plan as approved if not already approved.
+
+        This guards against duplicate approval/deploy requests racing in parallel.
+
+        Args:
+            session_id: Session UUID
+            user_id: User ID for ownership validation
+
+        Returns:
+            Updated ChatSession when the flag was claimed, None otherwise.
+        """
+        async with get_db() as conn:
+            row = await conn.fetchrow(
+                f"""
+                UPDATE chat_sessions
+                SET plan_approved = TRUE,
+                    plan_approved_at = NOW(),
+                    updated_at = NOW()
+                WHERE id = $1
+                  AND user_id = $2
+                  AND plan_approved = FALSE
+                RETURNING {_SESSION_COLUMNS}
+                """,
+                session_id,
+                user_id,
+            )
+            return self._row_to_session(row) if row else None
+
     async def clear_plan_approval(
         self,
         session_id: UUID,

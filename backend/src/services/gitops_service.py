@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -24,6 +25,14 @@ if TYPE_CHECKING:
     from src.services.security_pipeline import ValidationPipelineResult
 
 logger = logging.getLogger(__name__)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _strip_ansi(text: str | None) -> str:
+    """Strip ANSI escape sequences from CLI output for GitHub comments."""
+    if not text:
+        return ""
+    return _ANSI_ESCAPE_RE.sub("", text)
 
 
 @dataclass
@@ -395,7 +404,10 @@ class GitOpsService:
         change_count = changes.get("change", 0)
         destroy_count = changes.get("destroy", 0)
 
-        # Truncate plan output for GitHub comment limit (65535 chars)
+        # Clean ANSI escape codes and truncate for GitHub comment limit (65535 chars)
+        plan_output = _strip_ansi(plan_output)
+        error_message = _strip_ansi(error_message)
+
         max_output_len = 50000
         truncated = len(plan_output) > max_output_len
         display_output = plan_output[:max_output_len] if truncated else plan_output

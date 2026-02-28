@@ -28,6 +28,26 @@ WEBHOOK_REQUESTS_TOTAL = Counter(
     ["event_type", "status"],  # event_type: push/pull_request/etc, status: success/failure
 )
 
+# Codex App Server metrics
+CODEX_APPSERVER_RPC_TOTAL = Counter(
+    "fullrestore_codex_appserver_rpc_total",
+    "Total Codex App Server RPC calls",
+    ["method", "status"],  # status: success/error
+)
+
+CODEX_APPSERVER_RPC_DURATION = Histogram(
+    "fullrestore_codex_appserver_rpc_duration_seconds",
+    "Duration of Codex App Server RPC calls",
+    ["method"],
+    buckets=[0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10],
+)
+
+CODEX_APPSERVER_TURN_TOTAL = Counter(
+    "fullrestore_codex_appserver_turn_total",
+    "Total Codex App Server turns by lifecycle status",
+    ["status"],  # running/completed/failed/cancelled
+)
+
 
 def get_metrics() -> bytes:
     """Generate Prometheus metrics output."""

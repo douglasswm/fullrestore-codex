@@ -65,6 +65,38 @@ class TestTerraformOutput:
         assert "provider.tf" not in files
         assert len(files) == 1
 
+    def test_to_file_dict_deduplicates_required_providers_across_main_and_provider(self) -> None:
+        """to_file_dict should clean duplicate required_providers definitions."""
+        output = TerraformOutput(
+            main_tf="""
+terraform {
+  required_providers {
+    digitalocean = {
+      source = "digitalocean/digitalocean"
+    }
+  }
+}
+resource "digitalocean_app" "web" {}
+""",
+            provider_tf="""
+terraform {
+  required_providers {
+    digitalocean = {
+      source = "digitalocean/digitalocean"
+    }
+  }
+}
+provider "digitalocean" {}
+""",
+        )
+
+        files = output.to_file_dict()
+
+        assert "main.tf" in files
+        assert "provider.tf" in files
+        assert "required_providers" in files["main.tf"]
+        assert "required_providers" not in files["provider.tf"]
+
     def test_terraform_output_total_monthly_cost(self) -> None:
         """total_monthly_cost should sum all resource costs."""
         output = TerraformOutput(

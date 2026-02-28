@@ -13,6 +13,41 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
+
+class _DummyStream:
+    def __init__(self, lines: list[bytes] | None = None) -> None:
+        self._lines = list(lines or [])
+
+    async def readline(self) -> bytes:
+        if self._lines:
+            return self._lines.pop(0)
+        return b""
+
+
+class _DummyProcess:
+    def __init__(
+        self,
+        returncode: int = 0,
+        stdout_lines: list[bytes] | None = None,
+        stderr_lines: list[bytes] | None = None,
+        communicate_stdout: bytes = b"",
+        communicate_stderr: bytes = b"",
+    ) -> None:
+        self.returncode = returncode
+        self.stdout = _DummyStream(stdout_lines)
+        self.stderr = _DummyStream(stderr_lines)
+        self._communicate_stdout = communicate_stdout
+        self._communicate_stderr = communicate_stderr
+
+    async def wait(self) -> int:
+        return self.returncode
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        return self._communicate_stdout, self._communicate_stderr
+
+    def kill(self) -> None:
+        return None
+
 # =============================================================================
 # Phase 1: Sandbox Docker Image Tests (T1.1-T1.8)
 # =============================================================================
@@ -422,6 +457,93 @@ class TestDockerRuntimeExecution:
             result = await runtime.is_available()
 
             assert result is False
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_supports_storage_opt_size_true_for_overlay2_xfs(self) -> None:
+        """Storage size limit should be enabled only on overlay2+xfs hosts."""
+        from src.sandbox.docker_runtime import DockerRuntime
+
+        runtime = DockerRuntime()
+        docker_info = b'{"Driver":"overlay2","BackingFilesystem":"xfs"}'
+        process = _DummyProcess(returncode=0, communicate_stdout=docker_info)
+
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=process)) as mock_exec:
+            first = await runtime._supports_storage_opt_size()
+            second = await runtime._supports_storage_opt_size()
+
+        assert first is True
+        assert second is True
+        assert mock_exec.await_count == 1  # cached
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_supports_storage_opt_size_false_for_non_xfs(self) -> None:
+        """Storage size limit should be disabled on unsupported hosts."""
+        from src.sandbox.docker_runtime import DockerRuntime
+
+        runtime = DockerRuntime()
+        docker_info = b'{"Driver":"overlay2","BackingFilesystem":"extfs"}'
+        process = _DummyProcess(returncode=0, communicate_stdout=docker_info)
+
+        with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=process)):
+            result = await runtime._supports_storage_opt_size()
+
+        assert result is False
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_run_container_omits_storage_opt_when_unsupported(self) -> None:
+        """Docker command should skip --storage-opt when host does not support it."""
+        from src.sandbox.docker_runtime import DockerRuntime
+
+        runtime = DockerRuntime()
+        captured_cmd: dict[str, tuple[str, ...]] = {}
+
+        async def fake_exec(*cmd: str, **_kwargs: Any) -> _DummyProcess:
+            captured_cmd["cmd"] = cmd
+            return _DummyProcess(returncode=0)
+
+        with (
+            patch.object(runtime, "_supports_storage_opt_size", AsyncMock(return_value=False)),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        ):
+            _container, result = await runtime._run_container(
+                container_name="fr-sandbox-test",
+                work_dir=Path("/tmp"),
+                env_vars={},
+                command="echo ok",
+            )
+
+        assert result.success is True
+        assert "--storage-opt" not in captured_cmd["cmd"]
+
+    @pytest.mark.unit
+    @pytest.mark.asyncio
+    async def test_run_container_includes_storage_opt_when_supported(self) -> None:
+        """Docker command should include --storage-opt when host supports it."""
+        from src.sandbox.docker_runtime import DockerRuntime
+
+        runtime = DockerRuntime()
+        captured_cmd: dict[str, tuple[str, ...]] = {}
+
+        async def fake_exec(*cmd: str, **_kwargs: Any) -> _DummyProcess:
+            captured_cmd["cmd"] = cmd
+            return _DummyProcess(returncode=0)
+
+        with (
+            patch.object(runtime, "_supports_storage_opt_size", AsyncMock(return_value=True)),
+            patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        ):
+            _container, result = await runtime._run_container(
+                container_name="fr-sandbox-test",
+                work_dir=Path("/tmp"),
+                env_vars={},
+                command="echo ok",
+            )
+
+        assert result.success is True
+        assert "--storage-opt" in captured_cmd["cmd"]
 
 
 class TestExecutionResult:

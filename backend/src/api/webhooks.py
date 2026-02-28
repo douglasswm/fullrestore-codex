@@ -15,6 +15,7 @@ Security Hardening (Phase 1.4):
 import hashlib
 import hmac
 import logging
+import re
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager, suppress
@@ -34,6 +35,31 @@ WEBHOOK_DELIVERY_TTL = 86400  # 24 hours
 
 # Maximum age for webhook timestamps (5 minutes)
 MAX_WEBHOOK_AGE_SECONDS = 300
+_FULLRESTORE_COMMAND_PATTERN = re.compile(
+    r"(?im)^\s*(?:>\s*)?(?:@[\w-]+\s+)?/?fullrestore\s+(plan|apply|destroy)\b"
+)
+
+
+def _extract_fullrestore_command(comment_body: str) -> str | None:
+    """Extract a supported FullRestore command from comment body.
+
+    Accepts common variants, for example:
+    - fullrestore apply
+    - /fullrestore apply
+    - @fullrestore-bot fullrestore apply
+    - fullrestore apply please
+    """
+    match = _FULLRESTORE_COMMAND_PATTERN.search(comment_body.strip())
+    if not match:
+        return None
+    return f"fullrestore {match.group(1)}"
+
+
+def _command_success_reaction(command: str) -> str:
+    """Return success reaction for a recognized command."""
+    if command == "fullrestore apply":
+        return "rocket"
+    return "hooray"
 
 
 @asynccontextmanager
@@ -311,6 +337,32 @@ async def github_webhook(
             {
                 "action": payload.get("action"),
                 "issue_number": payload.get("issue", {}).get("number"),
+            },
+        )
+        return result
+    elif x_github_event == "pull_request_review_comment":
+        result = await handle_pull_request_review_comment_event(payload, x_github_delivery)
+        _audit_log_webhook(
+            x_github_event,
+            x_github_delivery,
+            client_ip,
+            True,
+            {
+                "action": payload.get("action"),
+                "pr_number": payload.get("pull_request", {}).get("number"),
+            },
+        )
+        return result
+    elif x_github_event == "pull_request_review":
+        result = await handle_pull_request_review_event(payload, x_github_delivery)
+        _audit_log_webhook(
+            x_github_event,
+            x_github_delivery,
+            client_ip,
+            True,
+            {
+                "action": payload.get("action"),
+                "pr_number": payload.get("pull_request", {}).get("number"),
             },
         )
         return result
@@ -684,6 +736,7 @@ async def handle_pull_request_event(
     Returns:
         Response dict with action taken
     """
+    from src.models.deployment import DeploymentStatus
     from src.services.deployment_service import deployment_service
     from src.workers.deployment_worker import apply_deployment_task, plan_deployment_task
 
@@ -760,6 +813,8 @@ async def handle_pull_request_event(
             pr_number=pr_number,
             repo_full_name=repo_full_name,
             installation_id=installation_id,
+            user_id=str(deployment.user_id),
+            provider=deployment.provider,
         )
 
         logger.info(f"Triggered plan for deployment {deployment_id} on PR #{pr_number}")
@@ -770,6 +825,22 @@ async def handle_pull_request_event(
         }
 
     elif action == "closed" and pr.get("merged"):
+        if deployment.status in {DeploymentStatus.DEPLOYING, DeploymentStatus.LIVE}:
+            logger.info(
+                "Apply already started for merged PR, skipping duplicate queue",
+                extra={
+                    "deployment_id": deployment_id,
+                    "pr_number": pr_number,
+                    "status": deployment.status.value,
+                },
+            )
+            return {
+                "status": "ignored",
+                "reason": "apply_already_started",
+                "deployment_id": deployment_id,
+                "pr_number": pr_number,
+            }
+
         # Trigger apply when PR is merged
         if not installation_id:
             logger.error(f"No installation_id in PR webhook for {repo_full_name}")
@@ -784,6 +855,8 @@ async def handle_pull_request_event(
             pr_number=pr_number,
             repo_full_name=repo_full_name,
             installation_id=installation_id,
+            user_id=str(deployment.user_id),
+            provider=deployment.provider,
         )
 
         logger.info(f"Triggered apply for deployment {deployment_id} on PR #{pr_number} merge")
@@ -828,6 +901,7 @@ async def handle_issue_comment_event(
         Response dict with action taken
     """
     from src.services.deployment_service import deployment_service
+    from src.services.github_service import github_service
     from src.workers.deployment_worker import (
         apply_deployment_task,
         destroy_deployment_gitops_task,
@@ -845,7 +919,10 @@ async def handle_issue_comment_event(
     repo = payload.get("repository", {})
     installation = payload.get("installation", {})
 
-    comment_body = comment.get("body", "").strip().lower()
+    comment_body_raw = comment.get("body", "")
+    comment_body = comment_body_raw.strip().lower()
+    command = _extract_fullrestore_command(comment_body_raw)
+    comment_id = comment.get("id")
     issue_number = issue.get("number")
     repo_full_name = repo.get("full_name")
     installation_id = installation.get("id")
@@ -874,8 +951,8 @@ async def handle_issue_comment_event(
             }
         await mark_delivery_processed(delivery_id)
 
-    # Check for FullRestore commands
-    if comment_body not in ("fullrestore plan", "fullrestore apply", "fullrestore destroy"):
+    # Check for FullRestore commands (tolerant parser for slash/mentions/extra text)
+    if command is None:
         return {
             "status": "ignored",
             "reason": "not_fullrestore_command",
@@ -890,6 +967,34 @@ async def handle_issue_comment_event(
 
     if not deployment:
         logger.warning(f"No deployment found for PR #{issue_number} in {repo_full_name}")
+
+        # Give visible feedback on the command comment when no deployment is linked.
+        resolved_installation_id = installation_id
+        if not resolved_installation_id and repo_full_name:
+            with suppress(Exception):
+                resolved_installation = await github_service.get_installation_for_repo(repo_full_name)
+                if resolved_installation:
+                    resolved_installation_id = resolved_installation.get("id")
+
+        if comment_id and resolved_installation_id:
+            with suppress(Exception):
+                access_token = await github_service.get_installation_access_token(int(resolved_installation_id))
+                await github_service.create_issue_comment_reaction(
+                    repo_full_name=repo_full_name,
+                    comment_id=comment_id,
+                    content="confused",
+                    access_token=access_token,
+                )
+                await github_service.create_issue_comment(
+                    repo_full_name=repo_full_name,
+                    issue_number=issue_number,
+                    body=(
+                        "I couldn't find an active FullRestore deployment record for this PR.\n\n"
+                        "If this PR was created before a local DB reset, create a new deployment PR from chat "
+                        "and then comment `fullrestore apply` again."
+                    ),
+                    access_token=access_token,
+                )
         return {
             "status": "ignored",
             "reason": "deployment_not_found",
@@ -897,6 +1002,15 @@ async def handle_issue_comment_event(
         }
 
     deployment_id = str(deployment.id)
+
+    # Fall back to repo installation lookup if installation payload is missing
+    if not installation_id and repo_full_name:
+        try:
+            resolved_installation = await github_service.get_installation_for_repo(repo_full_name)
+            if resolved_installation:
+                installation_id = resolved_installation.get("id")
+        except Exception as e:
+            logger.warning(f"Could not resolve installation from repo for {repo_full_name}: {e}")
 
     if not installation_id:
         logger.error(f"No installation_id in comment webhook for {repo_full_name}")
@@ -906,13 +1020,56 @@ async def handle_issue_comment_event(
             "pr_number": issue_number,
         }
 
-    if comment_body == "fullrestore plan":
+    try:
+        installation_id_int = int(installation_id)
+    except (TypeError, ValueError):
+        logger.error(f"Invalid installation_id in comment webhook: {installation_id}")
+        return {
+            "status": "error",
+            "reason": "invalid_installation_id",
+            "pr_number": issue_number,
+        }
+
+    # Add quick feedback reaction to show command is being processed.
+    installation_access_token: str | None = None
+    if comment_id:
+        try:
+            installation_access_token = await github_service.get_installation_access_token(installation_id_int)
+            await github_service.create_issue_comment_reaction(
+                repo_full_name=repo_full_name,
+                comment_id=comment_id,
+                content="eyes",
+                access_token=installation_access_token,
+            )
+        except Exception as e:
+            logger.warning(
+                "Failed to post processing reaction for command comment",
+                extra={
+                    "repo": repo_full_name,
+                    "pr_number": issue_number,
+                    "comment_id": comment_id,
+                    "error": str(e),
+                },
+            )
+
+    if command == "fullrestore plan":
         plan_deployment_task.delay(
             deployment_id=deployment_id,
             pr_number=issue_number,
             repo_full_name=repo_full_name,
-            installation_id=installation_id,
+            installation_id=installation_id_int,
+            user_id=str(deployment.user_id),
+            provider=deployment.provider,
         )
+
+        if installation_access_token and comment_id:
+            with suppress(Exception):
+                await github_service.create_issue_comment_reaction(
+                    repo_full_name=repo_full_name,
+                    comment_id=comment_id,
+                    content=_command_success_reaction(command),
+                    access_token=installation_access_token,
+                )
 
         logger.info(f"Triggered plan via comment for deployment {deployment_id}")
         return {
@@ -922,13 +1079,24 @@ async def handle_issue_comment_event(
             "triggered_by": "comment",
         }
 
-    elif comment_body == "fullrestore apply":
+    elif command == "fullrestore apply":
         apply_deployment_task.delay(
             deployment_id=deployment_id,
             pr_number=issue_number,
             repo_full_name=repo_full_name,
-            installation_id=installation_id,
+            installation_id=installation_id_int,
+            user_id=str(deployment.user_id),
+            provider=deployment.provider,
         )
+
+        if installation_access_token and comment_id:
+            with suppress(Exception):
+                await github_service.create_issue_comment_reaction(
+                    repo_full_name=repo_full_name,
+                    comment_id=comment_id,
+                    content=_command_success_reaction(command),
+                    access_token=installation_access_token,
+                )
 
         logger.info(f"Triggered apply via comment for deployment {deployment_id}")
         return {
@@ -938,13 +1106,22 @@ async def handle_issue_comment_event(
             "triggered_by": "comment",
         }
 
-    elif comment_body == "fullrestore destroy":
+    elif command == "fullrestore destroy":
         destroy_deployment_gitops_task.delay(
             deployment_id=deployment_id,
             pr_number=issue_number,
             repo_full_name=repo_full_name,
-            installation_id=installation_id,
+            installation_id=installation_id_int,
         )
+
+        if installation_access_token and comment_id:
+            with suppress(Exception):
+                await github_service.create_issue_comment_reaction(
+                    repo_full_name=repo_full_name,
+                    comment_id=comment_id,
+                    content=_command_success_reaction(command),
+                    access_token=installation_access_token,
+                )
 
         logger.info(f"Triggered destroy via comment for deployment {deployment_id}")
         return {
@@ -955,6 +1132,54 @@ async def handle_issue_comment_event(
         }
 
     return {"status": "ignored", "reason": "unknown_command"}
+
+
+async def handle_pull_request_review_comment_event(
+    payload: dict[str, Any],
+    delivery_id: str | None = None,
+) -> dict[str, Any]:
+    """Handle PR review comment commands using issue-comment processing flow.
+
+    GitHub sends inline code review comments under `pull_request_review_comment`,
+    not `issue_comment`. Normalize payload shape and delegate to the same command
+    handler so `fullrestore plan/apply/destroy` works in both places.
+    """
+    pull_request = payload.get("pull_request", {})
+    pr_number = pull_request.get("number")
+
+    normalized_payload = {
+        **payload,
+        "issue": {
+            "number": pr_number,
+            "pull_request": {"url": pull_request.get("url")},
+        },
+    }
+    return await handle_issue_comment_event(normalized_payload, delivery_id)
+
+
+async def handle_pull_request_review_event(
+    payload: dict[str, Any],
+    delivery_id: str | None = None,
+) -> dict[str, Any]:
+    """Handle PR review body commands (`fullrestore ...`)."""
+    review = payload.get("review", {})
+    pull_request = payload.get("pull_request", {})
+    action = payload.get("action")
+
+    # Commands can be submitted as review summaries, not issue comments.
+    if action not in {"submitted", "edited"}:
+        return {"status": "ignored", "reason": "not_review_submitted"}
+
+    normalized_payload = {
+        **payload,
+        "action": "created",
+        "comment": {"body": review.get("body", "")},
+        "issue": {
+            "number": pull_request.get("number"),
+            "pull_request": {"url": pull_request.get("url")},
+        },
+    }
+    return await handle_issue_comment_event(normalized_payload, delivery_id)
 
 
 # =============================================================================
@@ -1248,7 +1473,7 @@ async def github_atlantis_proxy(
 
     DEPRECATED: This endpoint is deprecated. Use Native GitOps (PR webhooks) instead.
     Atlantis has been removed because it only supports 1 GitHub App installation.
-    Configure your GitHub App to send webhooks directly to /webhooks/github.
+    Configure your GitHub App to send webhooks directly to /api/webhooks/github.
 
     This endpoint:
     1. Validates GitHub signature
@@ -1265,7 +1490,7 @@ async def github_atlantis_proxy(
     import warnings
 
     warnings.warn(
-        "Atlantis proxy endpoint is deprecated. Configure webhooks to /webhooks/github instead.",
+        "Atlantis proxy endpoint is deprecated. Configure webhooks to /api/webhooks/github instead.",
         DeprecationWarning,
         stacklevel=2,
     )

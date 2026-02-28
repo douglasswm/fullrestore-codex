@@ -11,6 +11,7 @@ from collections.abc import Awaitable
 from typing import Any
 from uuid import UUID
 
+import httpx
 from celery import shared_task
 
 from src.models.chat import MessageRole
@@ -42,7 +43,21 @@ def run_async[T](coro: Awaitable[T]) -> T:
     return loop.run_until_complete(coro)
 
 
-@shared_task(bind=True, base=BaseTask, name="deploy_from_chat")
+class NonRetryableDeploymentError(Exception):
+    """Deployment failure that should not be retried by Celery autoretry."""
+
+
+def _has_write_permission(permission: str | None) -> bool:
+    """Check whether a GitHub App permission level allows writes."""
+    return permission in {"write", "admin"}
+
+
+@shared_task(
+    bind=True,
+    base=BaseTask,
+    name="deploy_from_chat",
+    dont_autoretry_for=(NonRetryableDeploymentError,),
+)
 def deploy_from_chat_task(
     self: BaseTask,
     session_id: str,
@@ -98,6 +113,9 @@ def deploy_from_chat_task(
         },
     )
 
+    current_deployment_id = deployment_id or self.request.id
+    pr_target_repo = target_repository or repository_url
+
     # Phase message depends on whether we have pre-generated files
     if has_pregenerated:
         phase_message = "Creating pull request with infrastructure..."
@@ -114,14 +132,26 @@ def deploy_from_chat_task(
 
     try:
         # Get GitHub access token for the repository
-        installation = run_async(github_service.get_installation_for_repo(repository_url))
+        installation = run_async(github_service.get_installation_for_repo(pr_target_repo))
         if not installation:
-            raise ValueError(f"GitHub App not installed for repository {repository_url}")
+            raise NonRetryableDeploymentError(
+                f"GitHub App is not installed for repository {pr_target_repo}. Install the app and retry."
+            )
+
+        permissions = installation.get("permissions", {}) if isinstance(installation, dict) else {}
+        missing_permissions: list[str] = []
+        if not _has_write_permission(permissions.get("contents")):
+            missing_permissions.append("contents:write")
+        if not _has_write_permission(permissions.get("pull_requests")):
+            missing_permissions.append("pull_requests:write")
+        if missing_permissions:
+            raise NonRetryableDeploymentError(
+                "GitHub App installation is missing required repository permissions: "
+                f"{', '.join(missing_permissions)}. "
+                "Update app permissions and reinstall/refresh the app on this repository."
+            )
 
         access_token = run_async(github_service.get_installation_access_token(installation["id"]))
-
-        deployment_id = deployment_id or self.request.id
-        pr_target_repo = target_repository or repository_url
 
         if has_pregenerated:
             # Context Lake v2: Use pre-generated Terraform files (skip regeneration)
@@ -145,7 +175,7 @@ def deploy_from_chat_task(
             # Create PR directly with pre-generated files
             gitops_result = run_async(
                 gitops_service.create_deployment_pr(
-                    deployment_id=deployment_id,
+                    deployment_id=current_deployment_id,
                     repo_full_name=pr_target_repo,
                     terraform_files=terraform_files,
                     deployment_name=f"{repository_url} to {provider}",
@@ -160,7 +190,7 @@ def deploy_from_chat_task(
 
             run_async(
                 deployment_service.update_gitops_fields(
-                    deployment_id=deployment_id,
+                    deployment_id=current_deployment_id,
                     use_gitops=True,
                     gitops_branch=gitops_result.branch_name,
                     pull_request_number=gitops_result.pull_request_number,
@@ -170,13 +200,13 @@ def deploy_from_chat_task(
             )
             run_async(
                 deployment_service.update_deployment_status(
-                    deployment_id=deployment_id,
+                    deployment_id=current_deployment_id,
                     status=DeploymentStatus.PENDING_REVIEW,
                 )
             )
 
             result = {
-                "deployment_id": deployment_id,
+                "deployment_id": current_deployment_id,
                 "status": "pending_review",
                 "pull_request_url": gitops_result.pull_request_url,
                 "pull_request_number": gitops_result.pull_request_number,
@@ -194,7 +224,7 @@ def deploy_from_chat_task(
                     "provider_credentials": provider_credentials,
                     "branch": branch,
                     "target_repo": pr_target_repo,
-                    "deployment_id": deployment_id,
+                    "deployment_id": current_deployment_id,
                 }
             ).get(timeout=600)  # 10 minute timeout
 
@@ -264,10 +294,67 @@ def deploy_from_chat_task(
         }
 
     except Exception as e:
+        original_error = e
+        if isinstance(e, httpx.HTTPStatusError) and e.response is not None:
+            if e.response.status_code in {401, 403}:
+                e = NonRetryableDeploymentError(
+                    "GitHub denied write access to the repository. Ensure the GitHub App installation has "
+                    "'Contents: Read and write' and 'Pull requests: Read and write' permissions, then retry."
+                )
+            elif e.response.status_code == 404:
+                e = NonRetryableDeploymentError(
+                    f"Repository {pr_target_repo} was not found or is not accessible to the GitHub App installation."
+                )
+
+        should_finalize_failure = isinstance(e, NonRetryableDeploymentError) or self.request.retries >= self.max_retries
         logger.error(
             "Chat deployment failed",
-            extra={"session_id": session_id, "error": str(e)},
+            extra={
+                "session_id": session_id,
+                "deployment_id": current_deployment_id,
+                "error": str(e),
+                "non_retryable": isinstance(e, NonRetryableDeploymentError),
+            },
         )
+
+        # Persist terminal failures and unlock chat session for retries.
+        if should_finalize_failure:
+            from src.models.deployment import DeploymentStatus
+            from src.services.deployment_service import deployment_service
+
+            try:
+                run_async(
+                    deployment_service.update_deployment_status(
+                        deployment_id=current_deployment_id,
+                        status=DeploymentStatus.FAILED,
+                        error_message=str(e),
+                    )
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to persist failed deployment status",
+                    extra={"session_id": session_id, "deployment_id": current_deployment_id},
+                )
+
+            try:
+                run_async(
+                    chat_service.clear_plan_approval(
+                        session_id=UUID(session_id),
+                        user_id=UUID(user_id),
+                    )
+                )
+                run_async(
+                    chat_service.set_active_deployment(
+                        session_id=UUID(session_id),
+                        deployment_id=None,
+                        user_id=UUID(user_id),
+                    )
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to clear session approval lock after terminal deployment error",
+                    extra={"session_id": session_id, "deployment_id": current_deployment_id},
+                )
 
         # Publish error with recovery suggestions
         error_str = str(e)
@@ -298,4 +385,8 @@ def deploy_from_chat_task(
                 )
             )
 
-        raise
+        if isinstance(e, NonRetryableDeploymentError):
+            raise e
+        if original_error is e:
+            raise
+        raise original_error from e

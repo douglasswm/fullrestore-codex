@@ -8,18 +8,22 @@ from src.config.settings import get_settings
 
 settings = get_settings()
 
+celery_includes = [
+    "src.workers.analysis_worker",
+    "src.workers.deployment_worker",
+    "src.workers.state_sync_worker",
+    "src.workers.cleanup_worker",
+    "src.workers.chat_deployment_task",
+]
+if settings.codex_appserver_enabled:
+    celery_includes.append("src.workers.codex_appserver_worker")
+
 # Create Celery app
 app = Celery(
     "fullrestore",
     broker=str(settings.redis_url),
     backend=str(settings.redis_url),
-    include=[
-        "src.workers.analysis_worker",
-        "src.workers.deployment_worker",
-        "src.workers.state_sync_worker",
-        "src.workers.cleanup_worker",
-        "src.workers.chat_deployment_task",
-    ],
+    include=celery_includes,
 )
 
 # Celery configuration
@@ -55,6 +59,11 @@ app.conf.update(
         "src.workers.state_sync_worker.*": {"queue": "state_sync"},
         "src.workers.cleanup_worker.*": {"queue": "cleanup"},
         "src.workers.chat_deployment_task.*": {"queue": "deployment"},
+        **(
+            {"src.workers.codex_appserver_worker.*": {"queue": "analysis"}}
+            if settings.codex_appserver_enabled
+            else {}
+        ),
     },
     # Queue defaults
     task_default_queue="default",

@@ -13,12 +13,15 @@ import {
   FileCode,
   GitPullRequest,
   Lightbulb,
+  Loader2,
   Server,
 } from "lucide-react";
 import { useState } from "react";
 
+import { Button } from "@/components/ui/Button";
 import { Card } from "@/components/ui/Card";
 import {
+  ApprovalGateComponent,
   FileChangesComponent,
   MessageComponent,
   PlanSummaryComponent,
@@ -26,6 +29,7 @@ import {
   ResourcePreviewComponent,
   ThoughtTrailComponent,
 } from "@/services/chat";
+import { useChatStore } from "@/stores/chatStore";
 
 /**
  * Plan Summary Card - Shows provider, resource count, cost estimate
@@ -208,6 +212,80 @@ function ResourcePreviewCard({ component }: { component: ResourcePreviewComponen
 }
 
 /**
+ * Approval Gate Card - CTA for plan/terraform approval transitions
+ */
+function ApprovalGateCard({ component }: { component: ApprovalGateComponent }) {
+  const approvePlan = useChatStore((state) => state.approvePlan);
+  const approvePlanForDeployment = useChatStore((state) => state.approvePlanForDeployment);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const gateType = component.gate_type || "terraform";
+  const isTerraformGate = gateType === "terraform";
+  const isPending = component.status === "pending";
+  const isApproved = component.status === "approved";
+  const actionLabel = isTerraformGate ? "Create Pull Request" : "Approve & Generate Terraform";
+  const title = isTerraformGate ? "Ready for Pull Request" : "Ready for Terraform Generation";
+  const description = isTerraformGate
+    ? "Approve to create a deployment pull request for this repository."
+    : "Approve to proceed with Terraform generation for this deployment plan.";
+  const cardClass = isPending
+    ? "border-amber-200 bg-amber-50 dark:border-amber-800 dark:bg-amber-950"
+    : "border-green-200 bg-green-50 dark:border-green-800 dark:bg-green-950";
+  const statusLabel = isTerraformGate
+    ? isApproved
+      ? "Pull request approval completed."
+      : component.status
+    : component.status;
+
+  const handleApprove = async () => {
+    setIsSubmitting(true);
+    try {
+      if (isTerraformGate) {
+        await approvePlanForDeployment();
+      } else {
+        await approvePlan();
+      }
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  return (
+    <Card className={`${cardClass} !p-4`}>
+      <div className="flex items-center gap-2">
+        <GitPullRequest className={`h-5 w-5 ${isPending ? "text-amber-600" : "text-green-600"}`} />
+        <span className="font-semibold text-gray-900 dark:text-gray-100">{title}</span>
+      </div>
+      <p className="mt-1 text-sm text-gray-600 dark:text-gray-400">{description}</p>
+
+      {isPending ? (
+        <>
+          <div className="mt-3">
+            <Button onClick={handleApprove} disabled={isSubmitting} variant="primary">
+              {isSubmitting ? (
+                <>
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  Processing...
+                </>
+              ) : (
+                actionLabel
+              )}
+            </Button>
+          </div>
+          <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
+            Need changes? Reply in chat with what to modify.
+          </p>
+        </>
+      ) : (
+        <p className="mt-3 text-sm font-medium text-gray-700 dark:text-gray-300">
+          Status: {statusLabel}
+        </p>
+      )}
+    </Card>
+  );
+}
+
+/**
  * PR Created Card - Shows pull request link and status
  */
 function PRCreatedCard({ component }: { component: PRCreatedComponent }) {
@@ -318,6 +396,8 @@ function renderComponent(component: MessageComponent, index: number) {
       return <FileChangesCard key={index} component={component} />;
     case "resource_preview":
       return <ResourcePreviewCard key={index} component={component} />;
+    case "approval_gate":
+      return <ApprovalGateCard key={index} component={component} />;
     case "pr_created":
       return <PRCreatedCard key={index} component={component} />;
     case "thought_trail":

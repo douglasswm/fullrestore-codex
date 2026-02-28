@@ -407,6 +407,7 @@ export class ChatWebSocket {
   private readonly options: WebSocketOptions;
   private reconnectAttempts = 0;
   private isClosedIntentionally = false;
+  private reconnectTimeout: NodeJS.Timeout | null = null;
   private heartbeatInterval: NodeJS.Timeout | null = null;
   private lastServerActivity: number = Date.now();
   private serverTimeoutCheck: NodeJS.Timeout | null = null;
@@ -423,7 +424,16 @@ export class ChatWebSocket {
   }
 
   connect(): void {
-    if (this.ws?.readyState === WebSocket.OPEN) {
+    if (this.isClosedIntentionally) {
+      return;
+    }
+
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+
+    if (this.ws?.readyState === WebSocket.OPEN || this.ws?.readyState === WebSocket.CONNECTING) {
       return;
     }
 
@@ -442,6 +452,10 @@ export class ChatWebSocket {
         this.ws.send(JSON.stringify({ type: "auth", token: this.token }));
       }
       this.reconnectAttempts = 0;
+      if (this.reconnectTimeout) {
+        clearTimeout(this.reconnectTimeout);
+        this.reconnectTimeout = null;
+      }
       this.lastServerActivity = Date.now();
       this.startHeartbeat();
       this.startServerTimeoutCheck();
@@ -469,6 +483,7 @@ export class ChatWebSocket {
     this.ws.onclose = () => {
       this.stopHeartbeat();
       this.stopServerTimeoutCheck();
+      this.ws = null;
       this.options.onClose?.();
 
       if (!this.isClosedIntentionally && this.options.reconnect) {
@@ -487,13 +502,21 @@ export class ChatWebSocket {
       return;
     }
 
+    if (this.reconnectTimeout) {
+      return;
+    }
+
     this.reconnectAttempts++;
     // eslint-disable-next-line no-console
     console.log(
       `Attempting to reconnect chat WebSocket (${this.reconnectAttempts}/${this.options.maxReconnectAttempts})`
     );
 
-    setTimeout(() => {
+    this.reconnectTimeout = setTimeout(() => {
+      this.reconnectTimeout = null;
+      if (this.isClosedIntentionally) {
+        return;
+      }
       this.connect();
     }, this.options.reconnectInterval);
   }
@@ -536,6 +559,10 @@ export class ChatWebSocket {
 
   disconnect(): void {
     this.isClosedIntentionally = true;
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
     this.stopHeartbeat();
     this.stopServerTimeoutCheck();
 

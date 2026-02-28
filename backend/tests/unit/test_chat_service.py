@@ -553,3 +553,57 @@ class TestMessageCount:
             count = await service.count_messages(uuid4())
 
             assert count == 0
+
+
+class TestPlanApprovalAtomicClaim:
+    """Tests for atomic plan approval claim semantics."""
+
+    @pytest.fixture
+    def mock_conn(self):
+        """Create mock database connection."""
+        conn = AsyncMock()
+        return conn
+
+    @pytest.mark.asyncio
+    async def test_mark_plan_approved_if_unset_claims_once(self, mock_conn) -> None:
+        """Should set plan_approved only when flag is currently false."""
+        session_id = uuid4()
+        user_id = uuid4()
+        row = {
+            "id": session_id,
+            "user_id": user_id,
+            "repository_id": uuid4(),
+            "title": "Test Chat",
+            "created_at": datetime.now(UTC),
+            "updated_at": datetime.now(UTC),
+            "plan_approved": True,
+            "plan_approved_at": datetime.now(UTC),
+        }
+        mock_conn.fetchrow = AsyncMock(return_value=row)
+
+        with patch("src.services.chat_service.get_db") as mock_get_db:
+            mock_get_db.return_value.__aenter__.return_value = mock_conn
+            mock_get_db.return_value.__aexit__.return_value = None
+
+            service = ChatService()
+            session = await service.mark_plan_approved_if_unset(session_id, user_id)
+
+            assert session is not None
+            assert session.plan_approved is True
+
+            sql = mock_conn.fetchrow.call_args[0][0]
+            assert "plan_approved = FALSE" in sql
+
+    @pytest.mark.asyncio
+    async def test_mark_plan_approved_if_unset_returns_none_when_already_claimed(self, mock_conn) -> None:
+        """Should return None when another request already claimed approval."""
+        mock_conn.fetchrow = AsyncMock(return_value=None)
+
+        with patch("src.services.chat_service.get_db") as mock_get_db:
+            mock_get_db.return_value.__aenter__.return_value = mock_conn
+            mock_get_db.return_value.__aexit__.return_value = None
+
+            service = ChatService()
+            result = await service.mark_plan_approved_if_unset(uuid4(), uuid4())
+
+            assert result is None

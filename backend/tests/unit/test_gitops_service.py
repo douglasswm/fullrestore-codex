@@ -370,3 +370,25 @@ class TestPRBodyGeneration:
         )
 
         assert "security-pending" in body or "Security scan will run" in body
+
+
+class TestPlanCommentFormatting:
+    """Test plan comment formatting helpers."""
+
+    @pytest.fixture
+    def service(self):
+        """Fresh service instance."""
+        return GitOpsService()
+
+    def test_format_plan_comment_strips_ansi_sequences(self, service):
+        """Plan/error output in comments should not contain ANSI color codes."""
+        comment = service.format_plan_comment(
+            deployment_id="deploy-123",
+            plan_output="\x1b[31mError:\x1b[0m bad config",
+            changes={"add": 0, "change": 0, "destroy": 0},
+            success=False,
+            error_message="\x1b[31mReference to undeclared input variable\x1b[0m",
+        )
+
+        assert "\x1b[" not in comment
+        assert "Reference to undeclared input variable" in comment

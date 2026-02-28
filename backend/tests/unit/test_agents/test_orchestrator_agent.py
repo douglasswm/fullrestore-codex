@@ -264,6 +264,51 @@ class TestGenerateTerraformTool:
             mock_svc.set_terraform_result.assert_called_once()
             mock_svc.set_chat_flow_phase.assert_called_once()
 
+    @pytest.mark.asyncio
+    async def test_uses_plan_constraints_for_target_alignment(self, deps):
+        """Terraform generation should honor approved plan target constraints."""
+        deps.session.chat_flow_phase = "plan_generated"
+        deps.session.current_intent = {
+            "user_requirements": "Deploy to DigitalOcean App Platform",
+            "resources_planned": ["digitalocean_app"],
+        }
+        deps._context = MagicMock()
+
+        mock_terraform = MagicMock()
+        mock_terraform.total_monthly_cost = 24.0
+        mock_terraform.resource_count = 1
+        mock_terraform.resources_created = ["digitalocean_app.web"]
+        mock_terraform.warnings = []
+
+        mock_files = {"main.tf": 'resource "digitalocean_app" "web" {}'}
+        mock_metadata = {"success": True}
+
+        mock_ctx = MagicMock()
+        mock_ctx.deps = deps
+
+        with (
+            patch("src.services.agents.orchestrator_agent.chat_websocket_manager") as mock_ws,
+            patch("src.services.agents.orchestrator_agent.chat_service") as mock_svc,
+            patch(
+                "src.api.chat._generate_terraform",
+                new_callable=AsyncMock,
+                return_value=(mock_terraform, mock_files, mock_metadata),
+            ) as mock_generate_terraform,
+            patch("src.api.chat._build_terraform_components", return_value=[]),
+        ):
+            mock_ws.publish_tool_execution = AsyncMock()
+            mock_ws.publish_deployment_phase = AsyncMock()
+            mock_ws.publish_terraform_generated = AsyncMock()
+            mock_svc.set_terraform_result = AsyncMock()
+            mock_svc.set_chat_flow_phase = AsyncMock()
+
+            await generate_terraform(mock_ctx, "[PLAN_APPROVED]")
+
+            call_kwargs = mock_generate_terraform.call_args.kwargs
+            assert call_kwargs["required_resource_types"] == ["digitalocean_app"]
+            assert call_kwargs["forbidden_resource_types"] == ["digitalocean_droplet"]
+            assert "Deploy to DigitalOcean App Platform" in call_kwargs["user_requirements"]
+
 
 class TestAskClarifyingQuestionTool:
     """Tests for the ask_clarifying_question tool."""

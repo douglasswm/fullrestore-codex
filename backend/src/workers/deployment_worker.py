@@ -7,6 +7,7 @@ T200 [GitOps] - Updated to use GitOps PR-based workflow.
 
 import asyncio
 import logging
+import re
 import threading
 from collections.abc import Awaitable
 from typing import Any, TypeVar
@@ -15,6 +16,7 @@ from celery import shared_task
 
 from src.models.cloud_provider import CloudProvider
 from src.models.deployment import DeploymentStatus
+from src.models.provider import ProviderType
 from src.services.deployment_service import deployment_service
 from src.services.execution_service import execution_service
 from src.services.gitops_service import gitops_service
@@ -23,6 +25,7 @@ from src.utils.credential_encryption import decrypt_credentials
 from src.workers import BaseTask
 
 logger = logging.getLogger(__name__)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 T = TypeVar("T")
 
@@ -60,6 +63,22 @@ class TriggerType:
     PUSH = "push"  # Automatic on git push
     WEBHOOK = "webhook"  # Generic webhook trigger
     ROLLBACK = "rollback"
+
+
+def _normalize_provider_type(raw_provider: str | ProviderType) -> ProviderType:
+    """Normalize persisted provider string values to ProviderType enum."""
+    if isinstance(raw_provider, ProviderType):
+        return raw_provider
+    return ProviderType(str(raw_provider))
+
+
+def _sanitize_cli_output(value: str | None, max_len: int | None = None) -> str:
+    """Strip ANSI escape codes and optionally truncate output."""
+    text = value or ""
+    clean = _ANSI_ESCAPE_RE.sub("", text)
+    if max_len is not None:
+        return clean[:max_len]
+    return clean
 
 
 @shared_task(bind=True, base=BaseTask, name="deploy")
@@ -787,6 +806,8 @@ def plan_deployment_task(
     pr_number: int,
     repo_full_name: str,
     installation_id: int,
+    user_id: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """Run terraform plan only, post result as PR comment.
 
@@ -799,6 +820,8 @@ def plan_deployment_task(
         pr_number: Pull request number
         repo_full_name: Repository in format 'owner/repo'
         installation_id: GitHub App installation ID
+        user_id: Optional deployment owner ID (avoids an extra DB lookup when provided)
+        provider: Optional provider name (avoids an extra DB lookup when provided)
 
     Returns:
         Plan result with success status and output
@@ -814,6 +837,7 @@ def plan_deployment_task(
     from src.services.github_service import github_service
     from src.services.gitops_service import gitops_service
     from src.services.provider_service import provider_service
+    from src.utils.terraform_normalizer import normalize_terraform_files
 
     start_time = time.time()
 
@@ -831,41 +855,53 @@ def plan_deployment_task(
         # Get installation access token
         access_token = run_async(github_service.get_installation_access_token(installation_id))
 
-        # Get deployment record from database
-        deployment = run_async(deployment_service.get_deployment(deployment_id))
+        deployment_user_id = user_id
+        deployment_provider = provider
+        if not deployment_user_id or not deployment_provider:
+            # Backward-compatible fallback for older callers.
+            deployment = run_async(deployment_service.get_deployment(deployment_id))
 
-        if not deployment:
-            logger.error(f"Deployment {deployment_id} not found")
-            return {
-                "success": False,
-                "error": "Deployment not found",
-                "deployment_id": deployment_id,
-            }
+            if not deployment:
+                logger.error(f"Deployment {deployment_id} not found")
+                return {
+                    "success": False,
+                    "error": "Deployment not found",
+                    "deployment_id": deployment_id,
+                }
+            deployment_user_id = str(deployment.user_id)
+            deployment_provider = str(deployment.provider)
 
         # Get terraform files from the PR branch in GitHub
         branch_name = f"fullrestore/deploy-{deployment_id[:8]}"
         terraform_path = f"terraform/fullrestore/{deployment_id}"
         terraform_files: dict[str, str] = {}
 
-        try:
-            # Fetch main.tf from the PR branch
-            file_response = run_async(
-                github_service.get_file_content_with_sha(
-                    repo_full_name=repo_full_name,
-                    file_path=f"{terraform_path}/main.tf",
-                    branch=branch_name,
-                    access_token=access_token,
+        # Fetch all terraform files: main.tf is required, others are optional
+        required_files = ["main.tf"]
+        optional_files = ["variables.tf", "outputs.tf", "provider.tf"]
+
+        for tf_file in required_files + optional_files:
+            try:
+                file_response = run_async(
+                    github_service.get_file_content_with_sha(
+                        repo_full_name=repo_full_name,
+                        file_path=f"{terraform_path}/{tf_file}",
+                        branch=branch_name,
+                        access_token=access_token,
+                    )
                 )
-            )
-            content = base64.b64decode(file_response["content"]).decode("utf-8")
-            terraform_files["main.tf"] = content
-        except Exception as e:
-            logger.error(f"Failed to fetch terraform files from GitHub: {e}")
-            return {
-                "success": False,
-                "error": f"Could not fetch terraform files: {e}",
-                "deployment_id": deployment_id,
-            }
+                content = base64.b64decode(file_response["content"]).decode("utf-8")
+                terraform_files[tf_file] = content
+            except Exception as e:
+                if tf_file in required_files:
+                    logger.error(f"Failed to fetch required file {tf_file}: {e}")
+                    return {
+                        "success": False,
+                        "error": f"Could not fetch terraform files: {e}",
+                        "deployment_id": deployment_id,
+                    }
+                else:
+                    logger.info(f"Optional file {tf_file} not found, skipping: {e}")
 
         if not terraform_files:
             logger.error(f"No terraform files found for deployment {deployment_id}")
@@ -874,12 +910,14 @@ def plan_deployment_task(
                 "error": "No terraform files found",
                 "deployment_id": deployment_id,
             }
+        terraform_files = normalize_terraform_files(terraform_files)
 
         # Get provider credentials from provider_credentials table
+        provider_type = _normalize_provider_type(deployment_provider)
         credentials = run_async(
             provider_service.get_decrypted_credentials(
-                user_id=str(deployment.user_id),
-                provider=deployment.provider,
+                user_id=deployment_user_id,
+                provider=provider_type,
             )
         )
 
@@ -993,26 +1031,40 @@ def plan_deployment_task(
                 "deployment_id": deployment_id,
                 "pr_number": pr_number,
                 "error": str(e),
+                "retry_count": self.request.retries,
+                "max_retries": self.max_retries,
             },
         )
 
-        # Try to post error comment
-        try:
-            access_token = run_async(github_service.get_installation_access_token(installation_id))
-            run_async(
-                gitops_service.post_plan_result(
-                    repo_full_name=repo_full_name,
-                    pr_number=pr_number,
-                    deployment_id=deployment_id,
-                    plan_output="",
-                    changes={"add": 0, "change": 0, "destroy": 0},
-                    success=False,
-                    access_token=access_token,
-                    error_message=str(e),
+        is_final_attempt = self.request.retries >= self.max_retries
+
+        # Post error comment only on terminal failure to avoid PR spam during retries.
+        if is_final_attempt:
+            try:
+                access_token = run_async(github_service.get_installation_access_token(installation_id))
+                run_async(
+                    gitops_service.post_plan_result(
+                        repo_full_name=repo_full_name,
+                        pr_number=pr_number,
+                        deployment_id=deployment_id,
+                        plan_output="",
+                        changes={"add": 0, "change": 0, "destroy": 0},
+                        success=False,
+                        access_token=access_token,
+                        error_message=str(e),
+                    )
                 )
+            except Exception as comment_error:
+                logger.error(f"Failed to post error comment: {comment_error}")
+        else:
+            logger.info(
+                "Skipping PR error comment for retryable plan failure",
+                extra={
+                    "deployment_id": deployment_id,
+                    "pr_number": pr_number,
+                    "retry_count": self.request.retries,
+                },
             )
-        except Exception as comment_error:
-            logger.error(f"Failed to post error comment: {comment_error}")
 
         # Record failure metrics
         GITOPS_TASK_TOTAL.labels(task_type="plan", status="failure").inc()
@@ -1028,6 +1080,8 @@ def apply_deployment_task(
     pr_number: int,
     repo_full_name: str,
     installation_id: int,
+    user_id: str | None = None,
+    provider: str | None = None,
 ) -> dict[str, Any]:
     """Run terraform apply after PR approval/merge.
 
@@ -1040,6 +1094,8 @@ def apply_deployment_task(
         pr_number: Pull request number
         repo_full_name: Repository in format 'owner/repo'
         installation_id: GitHub App installation ID
+        user_id: Optional deployment owner ID (avoids an extra DB lookup when provided)
+        provider: Optional provider name (avoids an extra DB lookup when provided)
 
     Returns:
         Apply result with success status and live URL
@@ -1053,6 +1109,7 @@ def apply_deployment_task(
     from src.services.deployment_service import deployment_service
     from src.services.github_service import github_service
     from src.services.provider_service import provider_service
+    from src.utils.terraform_normalizer import normalize_terraform_files
 
     start_time = time.time()
 
@@ -1067,76 +1124,150 @@ def apply_deployment_task(
     )
 
     try:
+        def _post_apply_error_feedback(error_message: str) -> None:
+            """Post apply failure comment and persist failure status."""
+            clean_error = _sanitize_cli_output(error_message, 5000)
+            comment_body = f"""## ❌ Apply Failed
+
+**Deployment:** `{deployment_id}`
+
+### Error
+
+```
+{clean_error}
+```
+
+---
+*Fix the errors and comment `fullrestore apply` to retry, or merge the PR and let webhook apply run.*
+"""
+            try:
+                run_async(
+                    github_service.create_issue_comment(
+                        repo_full_name=repo_full_name,
+                        issue_number=pr_number,
+                        body=comment_body,
+                        access_token=access_token,
+                    )
+                )
+            except Exception as comment_error:
+                logger.warning(f"Failed to post apply error comment: {comment_error}")
+
+            try:
+                run_async(
+                    deployment_service.update_deployment_status(
+                        deployment_id,
+                        DeploymentStatus.FAILED,
+                        error_message=_sanitize_cli_output(error_message, 500),
+                    )
+                )
+            except Exception as status_error:
+                logger.warning(f"Failed to persist apply error status: {status_error}")
+
         # Get installation access token
         access_token = run_async(github_service.get_installation_access_token(installation_id))
 
-        # Get deployment record from database
-        deployment = run_async(deployment_service.get_deployment(deployment_id))
+        deployment_user_id = user_id
+        deployment_provider = provider
+        if not deployment_user_id or not deployment_provider:
+            # Backward-compatible fallback for callers that only pass deployment_id.
+            deployment = run_async(deployment_service.get_deployment(deployment_id))
 
-        if not deployment:
-            logger.error(f"Deployment {deployment_id} not found")
-            return {
-                "success": False,
-                "error": "Deployment not found",
-                "deployment_id": deployment_id,
-            }
+            if not deployment:
+                logger.error(f"Deployment {deployment_id} not found")
+                return {
+                    "success": False,
+                    "error": "Deployment not found",
+                    "deployment_id": deployment_id,
+                }
+            deployment_user_id = str(deployment.user_id)
+            deployment_provider = str(deployment.provider)
 
-        user_id = str(deployment.user_id)
-
-        # Get terraform files from the PR branch in GitHub
-        # For apply, files should be on main branch after merge
-        branch_name = "main"
+        # Get terraform files from GitHub.
+        # Prefer main for merged-PR workflow, but fall back to deployment branch
+        # for explicit `fullrestore apply` comments before merge.
+        branch_candidates = ["main", f"fullrestore/deploy-{deployment_id[:8]}"]
         terraform_path = f"terraform/fullrestore/{deployment_id}"
         terraform_files: dict[str, str] = {}
+        selected_branch: str | None = None
+        last_required_error: Exception | None = None
 
         # Fetch all terraform files: main.tf is required, others are optional
         required_files = ["main.tf"]
         optional_files = ["variables.tf", "outputs.tf", "provider.tf"]
 
-        for tf_file in required_files + optional_files:
-            try:
-                file_response = run_async(
-                    github_service.get_file_content_with_sha(
-                        repo_full_name=repo_full_name,
-                        file_path=f"{terraform_path}/{tf_file}",
-                        branch=branch_name,
-                        access_token=access_token,
+        for branch_name in branch_candidates:
+            branch_files: dict[str, str] = {}
+            missing_required = False
+
+            for tf_file in required_files + optional_files:
+                try:
+                    file_response = run_async(
+                        github_service.get_file_content_with_sha(
+                            repo_full_name=repo_full_name,
+                            file_path=f"{terraform_path}/{tf_file}",
+                            branch=branch_name,
+                            access_token=access_token,
+                        )
                     )
-                )
-                content = base64.b64decode(file_response["content"]).decode("utf-8")
-                terraform_files[tf_file] = content
-            except Exception as e:
-                if tf_file in required_files:
-                    logger.error(f"Failed to fetch required file {tf_file}: {e}")
-                    return {
-                        "success": False,
-                        "error": f"Could not fetch terraform files: {e}",
-                        "deployment_id": deployment_id,
-                    }
-                else:
-                    logger.info(f"Optional file {tf_file} not found, skipping: {e}")
+                    content = base64.b64decode(file_response["content"]).decode("utf-8")
+                    branch_files[tf_file] = content
+                except Exception as e:
+                    if tf_file in required_files:
+                        missing_required = True
+                        last_required_error = e
+                        logger.info(f"Required file {tf_file} not found on branch {branch_name}: {e}")
+                        break
+                    else:
+                        logger.info(f"Optional file {tf_file} not found on branch {branch_name}, skipping: {e}")
+
+            if missing_required:
+                continue
+
+            if branch_files:
+                terraform_files = branch_files
+                selected_branch = branch_name
+                break
 
         if not terraform_files:
-            logger.error(f"No terraform files found for deployment {deployment_id}")
+            error_message = (
+                "No terraform files found for apply. "
+                f"Tried branches: {', '.join(branch_candidates)}. "
+                f"Last error: {last_required_error!s}"
+            )
+            logger.error(error_message)
+            _post_apply_error_feedback(error_message)
             return {
                 "success": False,
-                "error": "No terraform files found",
+                "error": error_message,
                 "deployment_id": deployment_id,
             }
+        terraform_files = normalize_terraform_files(terraform_files)
+
+        logger.info(
+            "Loaded terraform files for apply",
+            extra={
+                "deployment_id": deployment_id,
+                "selected_branch": selected_branch,
+                "file_count": len(terraform_files),
+            },
+        )
 
         # Get provider credentials
+        provider_type = _normalize_provider_type(deployment_provider)
         credentials = run_async(
             provider_service.get_decrypted_credentials(
-                user_id=user_id,
-                provider=deployment.provider,
+                user_id=deployment_user_id,
+                provider=provider_type,
             )
         )
 
         if not credentials:
+            error_message = "Provider credentials not found"
             logger.error(f"No credentials found for deployment {deployment_id}")
+            _post_apply_error_feedback(error_message)
             return {
                 "success": False,
-                "error": "Provider credentials not found",
+                "error": error_message,
                 "deployment_id": deployment_id,
             }
 
@@ -1160,6 +1291,8 @@ def apply_deployment_task(
 
         # Extract live URL from outputs
         live_url = result.outputs.get("live_url") or result.outputs.get("url")
+        clean_stderr = _sanitize_cli_output(result.stderr, 5000)
+        clean_stdout = _sanitize_cli_output(result.stdout, 10000)
 
         # Post result as PR comment
         if result.success:
@@ -1173,7 +1306,7 @@ def apply_deployment_task(
 <summary>Show Apply Output</summary>
 
 ```
-{result.stdout[:10000] if result.stdout else "No output"}
+{clean_stdout if clean_stdout else "No output"}
 ```
 
 </details>
@@ -1189,14 +1322,14 @@ def apply_deployment_task(
 ### Error
 
 ```
-{result.stderr[:5000] if result.stderr else "Unknown error"}
+{clean_stderr if clean_stderr else "Unknown error"}
 ```
 
 <details>
 <summary>Show Full Output</summary>
 
 ```
-{result.stdout[:10000] if result.stdout else "No output"}
+{clean_stdout if clean_stdout else "No output"}
 ```
 
 </details>
@@ -1225,12 +1358,12 @@ def apply_deployment_task(
             )
         else:
             run_async(
-                deployment_service.update_deployment_status(
-                    deployment_id,
-                    DeploymentStatus.FAILED,
-                    error_message=result.stderr[:500] if result.stderr else "Apply failed",
+                    deployment_service.update_deployment_status(
+                        deployment_id,
+                        DeploymentStatus.FAILED,
+                        error_message=_sanitize_cli_output(result.stderr, 500) if result.stderr else "Apply failed",
+                    )
                 )
-            )
 
         logger.info(
             f"Apply {'succeeded' if result.success else 'failed'} for deployment {deployment_id}",
@@ -1252,7 +1385,7 @@ def apply_deployment_task(
             "deployment_id": deployment_id,
             "pr_number": pr_number,
             "live_url": live_url,
-            "error": result.stderr if not result.success else None,
+            "error": _sanitize_cli_output(result.stderr) if not result.success else None,
         }
 
     except Exception as e:
@@ -1355,10 +1488,11 @@ This deployment has already been destroyed.
             }
 
         # Get provider credentials
+        provider_type = _normalize_provider_type(deployment.provider)
         credentials = run_async(
             provider_service.get_decrypted_credentials(
                 user_id=str(deployment.user_id),
-                provider=deployment.provider,
+                provider=provider_type,
             )
         )
 

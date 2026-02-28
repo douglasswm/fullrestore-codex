@@ -17,6 +17,7 @@ from starlette.responses import Response
 from src.api.audit import router as audit_router
 from src.api.auth import router as auth_router
 from src.api.chat import router as chat_router
+from src.api.codex_appserver import router as codex_appserver_router
 from src.api.deployments import router as deployments_router
 from src.api.groups import router as groups_router
 from src.api.infrastructure import router as infrastructure_router
@@ -236,6 +237,10 @@ def create_app() -> FastAPI:
     app.include_router(state_storage_router, prefix="/api")
     app.include_router(users_router, prefix="/api")
     app.include_router(webhooks_router, prefix="/api")
+    # Backward-compatible alias for older webhook setup docs (/api/v1/webhooks/github).
+    app.include_router(webhooks_router, prefix="/api/v1")
+    if settings.codex_appserver_enabled:
+        app.include_router(codex_appserver_router, prefix="/api")
 
     return app
 
